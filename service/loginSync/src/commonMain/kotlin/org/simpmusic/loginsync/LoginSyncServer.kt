@@ -185,7 +185,7 @@ fun reachableAddresses(): List<LocalAddress> =
 private val HOST_ONLY_NIC_PREFIXES = listOf("docker", "br-", "veth", "virbr", "vboxnet", "vmnet", "podman", "cni")
 
 /** The name the user knows this computer by. Blocking on macOS (runs scutil). */
-private fun localDeviceName(): DeviceName {
+internal fun localDeviceName(): DeviceName {
     // Android (a TV): os.name is just "Linux" and there is no hostname worth showing, so ask
     // android.os.Build — by reflection, since this file is compiled for the Desktop JVM as well.
     if (System.getProperty("java.vm.name").orEmpty().startsWith("Dalvik")) {

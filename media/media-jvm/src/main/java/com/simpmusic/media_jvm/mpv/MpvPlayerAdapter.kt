@@ -5,13 +5,19 @@ import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
 import com.maxrave.domain.data.player.AudioOutputKind
+import com.maxrave.domain.data.player.EightDEffect
+import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.GenericPlaybackParameters
 import com.maxrave.domain.data.player.LiveStreamRegistry
+import com.maxrave.domain.mediaservice.automix.TrackStructure
+import com.maxrave.domain.mediaservice.automix.TransitionPlan
+import com.maxrave.domain.mediaservice.automix.TransitionPlanner
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.mediaservice.player.BassEnvelope
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.StreamRepository
@@ -51,6 +57,7 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlin.time.TimeSource
 
 private const val TAG = "MpvPlayerAdapter"
 
@@ -164,6 +171,11 @@ class MpvPlayerAdapter(
     @Volatile
     private var internalSleepFadeFactor = 1.0f
 
+    private val eightDOrbit = EightDOrbit()
+    private val _eightDAvailable = MutableStateFlow(true)
+    override val eightDAvailable: StateFlow<Boolean> = _eightDAvailable.asStateFlow()
+    private var eightDCleanupJob: Job? = null
+
     /**
      * Pitch shift the user asked for, 1.0 = unchanged.
      *
@@ -263,6 +275,15 @@ class MpvPlayerAdapter(
 
     // AutoMix metadata cache (in-memory, populated from Tidal via NewFormatEntity)
     private val audioMetaCache = ConcurrentHashMap<String, SongAudioMeta>()
+
+    // AutoMix structure: tempo, bars, drop and key measured from each track's own audio, and the
+    // transition placed by them (TransitionPlanner). Both fill in while the track plays.
+    private val trackStructures = ConcurrentHashMap<String, TrackStructure>()
+    private val structureAttempts = ConcurrentHashMap<String, Int>()
+    private val structureRetryAt = ConcurrentHashMap<String, Long>()
+    private var structureJob: Job? = null
+    private val transitionPlans = ConcurrentHashMap<String, TransitionPlan>()
+    private val pairsWithoutPlan: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private fun setCrossfading(value: Boolean) {
         if (isCrossfading != value) {
@@ -1184,6 +1205,9 @@ class MpvPlayerAdapter(
         if (effects != AudioEffects.NONE) {
             setAudioEffects(effects, ensureReverbIr(effects))
         }
+        if (_eightDAvailable.value && eightDOrbit.snapshot().effect != null) {
+            if (!setEightD(eightDOrbit)) markEightDUnavailable()
+        }
         // And the output: a fresh handle opens the system default, so without this the next track
         // would quietly leave the device the user picked.
         preferredAudioDevice?.let { setAudioDevice(it) }
@@ -1283,6 +1307,50 @@ class MpvPlayerAdapter(
         }
     }
 
+    override fun setEightD(effect: EightDEffect?) {
+        val normalized = effect?.normalized()
+        coroutineScope.launch {
+            val previous = eightDOrbit.snapshot().effect
+            if (previous == normalized) return@launch
+            eightDCleanupJob?.cancel()
+            eightDOrbit.setEffect(normalized)
+            if (!_eightDAvailable.value) {
+                forEachLiveHandle { it.setEightD(null) }
+            } else if (normalized != null) {
+                // Switching on fades in, also inside a switch-off's fade; a retune does not.
+                var refused = false
+                forEachLiveHandle { if (!it.setEightD(eightDOrbit, fadeIn = previous == null)) refused = true }
+                if (refused) markEightDUnavailable()
+            } else if (previous != null) {
+                forEachLiveHandle { it.setEightD(eightDOrbit, fadeOutEffect = previous) }
+                eightDCleanupJob = coroutineScope.launch {
+                    delay(EightDEffect.TRANSITION_MS)
+                    if (eightDOrbit.snapshot().effect == null) {
+                        forEachLiveHandle { it.setEightD(null) }
+                    }
+                }
+            }
+        }
+    }
+
+    /** A refused filter is a fact about this libmpv: stop asking every handle; the other tiers stay. */
+    private fun markEightDUnavailable() {
+        _eightDAvailable.value = false
+        forEachLiveHandle { it.setEightD(null) }
+    }
+
+    /** 8D bookkeeping every listened-to handle needs: the first install, and the live phase after each seek. */
+    private open inner class EightDSyncListener : MpvPlayerEventAdapter() {
+        override fun restarted(player: MpvPlayer) = syncEightD(player)
+
+        override fun seeking(player: MpvPlayer) = syncEightD(player)
+
+        private fun syncEightD(player: MpvPlayer) {
+            // MpvPlayer ignores the call once released, so no ownership check is needed.
+            coroutineScope.launch { if (!player.syncEightD()) markEightDUnavailable() }
+        }
+    }
+
     /** @return the impulse response path for [effects], or null when there is no reverb to install. */
     private fun ensureReverbIr(effects: AudioEffects): String? = effects.reverb?.let { ReverbIrFiles.ensure(it.preset)?.absolutePath }
 
@@ -1310,6 +1378,54 @@ class MpvPlayerAdapter(
     /** The mpv device the user picked, or null for mpv's `auto` (the system default). */
     @Volatile
     private var preferredAudioDevice: String? = null
+
+    override suspend fun loadWaveform(
+        mediaId: String,
+        onProgress: (FloatArray) -> Unit,
+    ): FloatArray? {
+        if (mediaId.isBlank() || LiveStreamRegistry.isLive(mediaId)) return null
+        return MpvWaveformReader.read(mediaId, onProgress) { waveformSourceUrl(mediaId) }
+    }
+
+    // The lyrics background asks every frame, so the answer comes from memory and a missing envelope is
+    // loaded in the background: from disk, or by the waveform's own decode of the track.
+    private val bassEnvelopes = ConcurrentHashMap<String, BassEnvelope>()
+    private val bassAttempts = ConcurrentHashMap<String, Long>()
+
+    override fun bassPulse(
+        mediaId: String,
+        positionMs: Long,
+    ): Float {
+        if (mediaId.isBlank() || LiveStreamRegistry.isLive(mediaId)) return 0f
+        bassEnvelopes[mediaId]?.let { return it.pulseAt(positionMs) }
+        val now = System.currentTimeMillis()
+        val last = bassAttempts[mediaId]
+        // One load at a time per track, and a failed one (no URL yet, a slice without the filters) waits
+        // a little before the next frame starts another.
+        if (last == null || now - last >= BASS_RETRY_MS) {
+            bassAttempts[mediaId] = now
+            coroutineScope.launch(Dispatchers.IO) {
+                val bass = runCatching { MpvWaveformReader.bass(mediaId) { waveformSourceUrl(mediaId) } }.getOrNull() ?: return@launch
+                // Only the tracks around the current one are worth holding.
+                if (bassEnvelopes.size >= MAX_BASS_ENVELOPES) bassEnvelopes.clear()
+                bassEnvelopes[mediaId] = bass
+            }
+        }
+        return 0f
+    }
+
+    /**
+     * The track's audio alone, found the way [extractPlayableUrl] finds it: a download first, then the
+     * format's own audio URL. No fallback extraction: a waveform is not worth another extraction.
+     */
+    private suspend fun waveformSourceUrl(videoId: String): String? {
+        File(getDownloadPath())
+            .listFiles()
+            ?.firstOrNull { it.name.contains(videoId) && !it.name.contains(MERGING_DATA_TYPE.VIDEO) && it.length() > 0 }
+            ?.let { return it.absolutePath }
+        val audioUrl = streamRepository.getNewFormat(videoId).lastOrNull()?.audioUrl?.takeIf { it.isNotEmpty() } ?: return null
+        return audioUrl.takeIf { streamRepository.is403Url(it).firstOrNull() == false }
+    }
 
     override fun selectAudioOutput(id: String?) {
         preferredAudioDevice = id?.takeIf { it != MPV_AUTO_DEVICE }
@@ -1353,6 +1469,8 @@ class MpvPlayerAdapter(
     // ========== Release Resources ==========
 
     override fun release() {
+        eightDCleanupJob?.cancel()
+        eightDOrbit.setPlaying(false)
         currentLoadJob?.cancel()
         precacheJob?.cancel()
         positionUpdateJob?.cancel()
@@ -1385,6 +1503,7 @@ class MpvPlayerAdapter(
 
         val oldState = internalState
         internalState = newState
+        eightDOrbit.setPlaying(newState == InternalState.PLAYING)
 
         Logger.d(TAG, "State transition: $oldState -> $newState (playWhenReady=$internalPlayWhenReady)")
 
@@ -1650,7 +1769,7 @@ class MpvPlayerAdapter(
         cleanupEventListenerInternal()
 
         val listener =
-            object : MpvPlayerEventAdapter() {
+            object : EightDSyncListener() {
                 override fun finished(player: MpvPlayer) {
                     Logger.d(TAG, "End of stream reached")
                     coroutineScope.launch {
@@ -1787,6 +1906,9 @@ class MpvPlayerAdapter(
                     if (isStalled != cachedIsLoading) {
                         Logger.w(TAG, "isLoading changed: $cachedIsLoading -> $isStalled")
                         cachedIsLoading = isStalled
+                        // A stall stops the audio but not the PLAYING state; the orbit must stop
+                        // with the audio, or the next handle joins ahead of what was heard.
+                        eightDOrbit.setPlaying(internalState == InternalState.PLAYING && !isStalled)
                         notifyListeners { onIsLoadingChanged(isStalled) }
                     }
                 }
@@ -1989,6 +2111,18 @@ class MpvPlayerAdapter(
 
                     Logger.d(TAG, "Starting crossfade to track $nextIndex ($nextVideoId)")
 
+                    // The placed transition, if the outgoing track is at its window. The end-of-file
+                    // path and a fade begun after a seek past the window get the plain fade from 0.
+                    val isAutoMode = crossfadeDurationMs == DataStoreManager.CROSSFADE_DURATION_AUTO
+                    val plan =
+                        if (isAutoMode) {
+                            val outgoingVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
+                            transitionPlan(outgoingVideoId, nextVideoId)?.startingAt(currentPlayer?.time ?: 0L)
+                        } else {
+                            null
+                        }
+                    val incomingStartMs = plan?.incomingStartMs ?: 0L
+
                     // Extract URL on IO thread (network), mpv native calls stay on service thread
                     val cachedPrecache = precachedPlayers.remove(nextVideoId)
                     val nextPlayer: MpvPlayer? =
@@ -2002,10 +2136,12 @@ class MpvPlayerAdapter(
                                 null
                             } else {
                                 createMediaPlayerInternal(nextSource)?.also { newPlayer ->
-                                    newPlayer.loadFile(buildPlaybackUrl(nextSource), startPaused = true)
+                                    newPlayer.loadFile(buildPlaybackUrl(nextSource), startPaused = true, startMs = incomingStartMs)
                                 }
                             }
                         }
+                    // A precached handle sits paused at 0; its cache already holds the intro.
+                    if (cachedPrecache?.player != null && incomingStartMs > 0) nextPlayer?.seekTo(incomingStartMs)
 
                     if (nextPlayer != null) {
                         // Setup secondary player with its OWN listener.
@@ -2013,7 +2149,7 @@ class MpvPlayerAdapter(
                         // the event listener from the current player (which is still playing).
                         secondaryPlayer = nextPlayer
                         nextPlayer.setEventListener(
-                            object : MpvPlayerEventAdapter() {
+                            object : EightDSyncListener() {
                                 override fun error(player: MpvPlayer) {
                                     Logger.e(TAG, "Secondary player error during crossfade")
                                     coroutineScope.launch {
@@ -2045,7 +2181,6 @@ class MpvPlayerAdapter(
                     crossfadeFromIndex = localCurrentMediaItemIndex
 
                     // AutoMix: load metadata and calculate parameters
-                    val isAutoMode = crossfadeDurationMs == DataStoreManager.CROSSFADE_DURATION_AUTO
                     if (isAutoMode || djCrossfadeEnabled) {
                         loadAudioMetaIfNeeded(currentVideoId)
                         loadAudioMetaIfNeeded(nextVideoId)
@@ -2069,7 +2204,9 @@ class MpvPlayerAdapter(
 
                     // AutoMix: resolve duration and BPM ratio
                     val resolvedConfigDurationMs =
-                        if (isAutoMode) {
+                        if (plan != null) {
+                            plan.durationMs.toInt()
+                        } else if (isAutoMode) {
                             resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId)
                         } else {
                             crossfadeDurationMs
@@ -2098,6 +2235,7 @@ class MpvPlayerAdapter(
                     Logger.d(
                         TAG,
                         "Crossfade duration: configured=${resolvedConfigDurationMs}ms (auto=$isAutoMode), " +
+                            "placed=${plan ?: "no, from the start of the next track"}, " +
                             "bpmRatio=$bpmSpeedRatio, pitchRatio=$keyPitchRatio, " +
                             "actualRemaining=${actualTimeRemaining}ms, effective=${effectiveCrossfadeDurationMs}ms",
                     )
@@ -2292,10 +2430,17 @@ class MpvPlayerAdapter(
         var lastOutgoingPitch = -1f
 
         try {
+            // Each step waits for its own mark from the fade's start, not a fixed delay after the previous
+            // step's work, so the time spent retuning the players never adds up and the fade ends at
+            // effectiveDurationMs, where the plan lands the incoming drop. Waiting a full step after every
+            // step (the last one included) ran a 22.4 s fade about 1.4 s long.
+            val fadeStart = TimeSource.Monotonic.markNow()
             for (step in 0..steps) {
                 currentCoroutineContext().ensureActive()
+                val wait = effectiveDurationMs.toLong() * step / steps - fadeStart.elapsedNow().inWholeMilliseconds
+                if (wait > 0) delay(wait)
 
-                val progress = step.toFloat() / steps
+                val progress = (fadeStart.elapsedNow().inWholeMilliseconds.toFloat() / effectiveDurationMs).coerceIn(0f, 1f)
                 val angle = progress * Math.PI / 2.0
 
                 val fadeOutVolume = (targetVolume * kotlin.math.cos(angle)).toInt()
@@ -2348,8 +2493,6 @@ class MpvPlayerAdapter(
                         lastOutgoingPitch = qOutPitch
                     }
                 }
-
-                delay(delayPerStep.toLong())
             }
 
             finalizeCrossfade(nextIndex, nextPlayer)
@@ -2430,6 +2573,66 @@ class MpvPlayerAdapter(
         val keyScale: String?,
     )
 
+    /**
+     * Measures the given tracks in the background, one at a time, through the waveform reader's single
+     * decode. Tidal's metadata is loaded first, so a plan is built from the tempo and key the fade will
+     * use. A failed measurement is tried again after [STRUCTURE_RETRY_MS], at most
+     * [STRUCTURE_MAX_ATTEMPTS] times a session; a job already running is left to finish.
+     */
+    private fun measureTrackStructures(vararg videoIds: String) {
+        if (structureJob?.isActive == true) return
+        val now = System.currentTimeMillis()
+        val wanted =
+            videoIds.filter { id ->
+                id.isNotBlank() &&
+                    !trackStructures.containsKey(id) &&
+                    !LiveStreamRegistry.isLive(id) &&
+                    (structureRetryAt[id] ?: 0L) <= now &&
+                    (structureAttempts[id] ?: 0) < STRUCTURE_MAX_ATTEMPTS
+            }
+        if (wanted.isEmpty()) return
+        structureJob =
+            coroutineScope.launch {
+                for (id in wanted) {
+                    loadAudioMetaIfNeeded(id)
+                    structureAttempts[id] = (structureAttempts[id] ?: 0) + 1
+                    structureRetryAt[id] = System.currentTimeMillis() + STRUCTURE_RETRY_MS
+                    val structure =
+                        try {
+                            MpvWaveformReader.structure(id) { waveformSourceUrl(id) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Logger.w(TAG, "AutoMix: could not measure $id: ${e.message}")
+                            null
+                        } ?: continue
+                    trackStructures[id] = structure
+                }
+            }
+    }
+
+    /** Where the fade from [currentVideoId] into [nextVideoId] sits, once both are measured. */
+    private fun transitionPlan(
+        currentVideoId: String,
+        nextVideoId: String,
+    ): TransitionPlan? {
+        val outgoing = trackStructures[currentVideoId] ?: return null
+        val incoming = trackStructures[nextVideoId] ?: return null
+        val key = "$currentVideoId>$nextVideoId"
+        transitionPlans[key]?.let { return it }
+        if (key in pairsWithoutPlan) return null
+        val plan =
+            TransitionPlanner.plan(
+                outgoing,
+                incoming,
+                resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId).toLong(),
+                calculateBpmSpeedRatio(currentVideoId, nextVideoId),
+            )
+        if (plan != null) transitionPlans[key] = plan else pairsWithoutPlan.add(key)
+        Logger.d(TAG, "AutoMix plan $key: ${plan ?: "no clear drop, plain fade at the end"}")
+        return plan
+    }
+
     private suspend fun loadAudioMetaIfNeeded(videoId: String) {
         if (videoId.isBlank() || audioMetaCache.containsKey(videoId)) return
         try {
@@ -2454,12 +2657,20 @@ class MpvPlayerAdapter(
         return 30000.0 - (clampedBpm - 70) * 230.0
     }
 
+    /**
+     * The BPM a fade's length is worked out from: Tidal's, else the one measured from the waveform. The
+     * measured one sets only the length (7 of 177 tracks measured off by far more than a rounding), never the
+     * tempo match, which stays on Tidal's alone in [calculateBpmSpeedRatio].
+     */
+    private fun bpmForFadeLength(videoId: String): Int? =
+        audioMetaCache[videoId]?.bpm ?: trackStructures[videoId]?.bpm?.roundToInt()
+
     private fun resolveAutoCrossfadeDurationMs(
         currentVideoId: String,
         nextVideoId: String,
     ): Int {
-        val currentBpm = audioMetaCache[currentVideoId]?.bpm
-        val nextBpm = audioMetaCache[nextVideoId]?.bpm
+        val currentBpm = bpmForFadeLength(currentVideoId)
+        val nextBpm = bpmForFadeLength(nextVideoId)
         if (currentBpm == null || nextBpm == null) return AUTO_FALLBACK_DURATION_MS
         if (currentBpm <= 0 || nextBpm <= 0) return AUTO_FALLBACK_DURATION_MS
 
@@ -2570,8 +2781,10 @@ class MpvPlayerAdapter(
         /** Floor for the shortest track worth crossfading, in ms. */
         private const val MIN_CROSSFADE_TRACK_MS = 20_000L
 
-        private const val AUTO_FALLBACK_DURATION_MS = 30000
-        private const val AUTO_MIN_DURATION_MS = 20000
+        private const val AUTO_FALLBACK_DURATION_MS = 24000
+        private const val STRUCTURE_RETRY_MS = 30_000L
+        private const val STRUCTURE_MAX_ATTEMPTS = 3
+        private const val AUTO_MIN_DURATION_MS = 15000
         private const val AUTO_MAX_DURATION_MS = 45000
         private val BEAT_COUNT_OPTIONS = intArrayOf(8, 16, 24, 32, 40, 48, 64, 80, 96)
         private const val DEFAULT_BEAT_COUNT = 32
@@ -2830,15 +3043,28 @@ class MpvPlayerAdapter(
                                         val nextVideoId = playlist.getOrNull(getNextMediaItemIndex())?.mediaId
                                         val isPrecached = nextVideoId != null && precachedPlayers.containsKey(nextVideoId)
                                         val preparationBufferMs = if (isPrecached) 0L else 3000L
+                                        val isAutoMode = crossfadeDurationMs == DataStoreManager.CROSSFADE_DURATION_AUTO
+                                        val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
+                                        if (isAutoMode) measureTrackStructures(currentVideoId, nextVideoId ?: "")
+                                        val plan = if (isAutoMode) transitionPlan(currentVideoId, nextVideoId ?: "") else null
                                         val resolvedDurationMs =
-                                            if (crossfadeDurationMs == DataStoreManager.CROSSFADE_DURATION_AUTO) {
-                                                val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
+                                            if (isAutoMode) {
                                                 resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId ?: "")
                                             } else {
                                                 crossfadeDurationMs
                                             }
                                         val triggerThreshold = resolvedDurationMs.toLong() + preparationBufferMs
-                                        if (timeRemaining in 1..triggerThreshold) {
+                                        // A placed fade starts when the outgoing track reaches its window,
+                                        // with no preparation lead: the incoming track must not start early,
+                                        // or its drop misses the phrase end. Past the window (a seek) it falls
+                                        // back to the end of the track.
+                                        val reached =
+                                            if (plan != null && pos < plan.outgoingEndMs) {
+                                                pos >= plan.outgoingStartMs
+                                            } else {
+                                                timeRemaining in 1..triggerThreshold
+                                            }
+                                        if (reached) {
                                             if (hasNextMediaItem()) {
                                                 val nextIndex = getNextMediaItemIndex()
                                                 triggerCrossfadeTransition(nextIndex)
@@ -3292,6 +3518,11 @@ class MpvPlayerAdapter(
 }
 
 private const val MPV_AUTO_DEVICE = "auto"
+
+// The lyrics background's bass: how long a failed load waits (a failed decode re-runs the whole
+// track), and how many tracks stay in memory.
+private const val BASS_RETRY_MS = 30_000L
+private const val MAX_BASS_ENVELOPES = 8
 
 /**
  * The outputs [driver] can route to, read off mpv's `audio-device-list`, with [activeDevice] marked.

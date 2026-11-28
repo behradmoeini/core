@@ -212,15 +212,19 @@ internal class StreamRepositoryImpl(
                             ", expires in ${response.streamingData?.expiresInSeconds}s",
                     )
                     val durationSecond = response.videoDetails?.lengthSeconds?.toIntOrNull()
-                    // AutoMix metadata (tempo and key) from Tidal's official API. Fork: it used to be
-                    // fetched right here, before the stream URL was handed to the player, so every
-                    // song waited for a Tidal search before it could start. Only a crossfade
-                    // minutes later reads it, so it is looked up after the URL is out and written
-                    // into the row then.
-                    val tidalBpm: Int? = null
-                    val tidalMusicKey: String? = null
-                    val tidalKeyScale: String? = null
-                    if (!isVideo && durationSecond != null && data.third == MediaType.Song) {
+                    // AutoMix metadata (tempo and key) from Tidal. Fork: it is looked up after the stream URL
+                    // is out (afterStart below), not before, so a song never waits for a Tidal search to
+                    // start. What an earlier lookup found is kept: it is never asked for again and never
+                    // wiped by a failed lookup. Asked only while AutoMix (crossfade on Auto) is on, the
+                    // one thing that uses it.
+                    val stored = if (isVideo) null else localDataSource.getNewFormat(videoId)
+                    val tidalBpm: Int? = stored?.bpm
+                    val tidalMusicKey: String? = stored?.musicKey
+                    val tidalKeyScale: String? = stored?.keyScale
+                    val autoMixOn =
+                        dataStoreManager.crossfadeEnabled.first() == DataStoreManager.TRUE &&
+                            dataStoreManager.crossfadeDuration.first() == DataStoreManager.CROSSFADE_DURATION_AUTO
+                    if (tidalBpm == null && autoMixOn && !isVideo && durationSecond != null && data.third == MediaType.Song) {
                         val title = response.videoDetails?.title ?: ""
                         val author = response.videoDetails?.author ?: ""
                         val q =
