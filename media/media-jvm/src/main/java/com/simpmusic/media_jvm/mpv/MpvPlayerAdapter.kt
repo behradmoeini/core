@@ -1906,6 +1906,11 @@ class MpvPlayerAdapter(
         return current in ids && next in ids
     }
 
+    /** Podcast and audiobook episodes are spoken word; never overlap them with crossfade. */
+    private fun isCurrentOrNextDirectAudio(): Boolean =
+        currentMediaItem?.mediaId?.let(com.maxrave.domain.data.player.DirectAudio::isDirect) == true ||
+            playlist.getOrNull(getNextMediaItemIndex())?.mediaId?.let(com.maxrave.domain.data.player.DirectAudio::isDirect) == true
+
     /**
      * Handle track end
      */
@@ -1929,7 +1934,8 @@ class MpvPlayerAdapter(
                 !isCurrentTrackLive() &&
                 !isNextTrackLive() &&
                 !isCurrentTrackTooShortForCrossfade() &&
-                !isWithinAlbum()
+                !isWithinAlbum() &&
+                !isCurrentOrNextDirectAudio()
 
         if (shouldCrossfade) {
             val nextIndex = getNextMediaItemIndex()
@@ -2819,7 +2825,8 @@ class MpvPlayerAdapter(
                                 !isCurrentTrackLive() &&
                                 !isNextTrackLive() &&
                                 !isCurrentTrackTooShortForCrossfade() &&
-                                !isWithinAlbum()
+                                !isWithinAlbum() &&
+                                !isCurrentOrNextDirectAudio()
                             ) {
                                 val player = currentPlayer
                                 if (player != null) {

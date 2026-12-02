@@ -1793,10 +1793,12 @@ class JvmMediaPlayerHandlerImpl(
                 }
             }
         } else if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
-            Logger.w(TAG, "loadMore: Endless Queue")
             val lastTrack =
                 queueData.value.data.listTracks
                     .lastOrNull() ?: return
+            // Fork: a podcast episode has no YouTube radio; don't turn a restored episode queue into RADIO.
+            if (com.maxrave.domain.data.player.DirectAudio.isDirect(lastTrack.videoId)) return
+            Logger.w(TAG, "loadMore: Endless Queue")
             _queueData.update {
                 it.copy(
                     queueState = QueueData.StateSource.STATE_INITIALIZED,
