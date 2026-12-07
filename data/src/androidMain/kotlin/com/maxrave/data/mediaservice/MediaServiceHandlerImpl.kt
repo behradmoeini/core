@@ -939,7 +939,8 @@ internal class MediaServiceHandlerImpl(
     /** Whether the queue can be carried on past its last song (a podcast episode has no radio). */
     private fun canContinueQueue(): Boolean {
         val last = queueData.value.data.listTracks.lastOrNull() ?: return false
-        return !com.maxrave.domain.data.player.DirectAudio.isDirect(last.videoId) && endlessQueueOn()
+        return !com.maxrave.domain.data.player.DirectAudio.isDirect(last.videoId) &&
+            (endlessQueueOn() || queueData.value.data.playlistId == REPLAY_MIX_PLAYLIST_ID)
     }
 
     private fun continueWhenMoreArrives(why: String) {
