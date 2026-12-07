@@ -973,7 +973,7 @@ class JvmMediaPlayerHandlerImpl(
     private fun updateNextPreviousTrackAvailability() {
         _controlState.value =
             _controlState.value.copy(
-                isNextAvailable = player.hasNextMediaItem(),
+                isNextAvailable = player.hasNextMediaItem() || canContinueQueue(),
                 // On the first track of the queue Previous restarts it, so the button stays usable there,
                 // except under Repeat All in a radio or a mix, where it would wrap round to the end of a
                 // queue that keeps loading more.
@@ -1007,6 +1007,68 @@ class JvmMediaPlayerHandlerImpl(
             player.playWhenReady = true
         }
         updateNextPreviousTrackAvailability()
+        if (advanceWhenMore && player.hasNextMediaItem()) {
+            advanceWhenMore = false
+            if (System.currentTimeMillis() - advanceRequestedAt < ADVANCE_WAIT_MS) {
+                Logger.i(TAG, "Queue: more songs arrived, moving on")
+                player.seekToNext()
+                player.play()
+            }
+        }
+    }
+
+    /* Fork: the queue always has something next while endless queue is on. */
+
+    /** Set when playback reached the end of the queue, or Next was pressed there, while more was fetched. */
+    @Volatile
+    private var advanceWhenMore = false
+    private var advanceRequestedAt = 0L
+    private var queueAheadJob: Job? = null
+
+    private fun endlessQueueOn(): Boolean = runBlocking { dataStoreManager.endlessQueue.first() } == TRUE
+
+    /** Whether the queue can be carried on past its last song (a podcast episode has no radio). */
+    private fun canContinueQueue(): Boolean {
+        val last = queueData.value.data.listTracks.lastOrNull() ?: return false
+        return !com.maxrave.domain.data.player.DirectAudio.isDirect(last.videoId) && endlessQueueOn()
+    }
+
+    private fun continueWhenMoreArrives(why: String) {
+        if (!canContinueQueue()) return
+        Logger.i(TAG, "Queue: $why, fetching more")
+        advanceWhenMore = true
+        advanceRequestedAt = System.currentTimeMillis()
+        keepQueueAhead(force = true)
+    }
+
+    /**
+     * Asks for more songs when fewer than three are left after the one playing. A request made while
+     * the queue is still loading waits for the load instead of being dropped: that dropped request is
+     * what left a single song, or a short mix, with nothing after it.
+     */
+    private fun keepQueueAhead(force: Boolean = false) {
+        fun needsMore(): Boolean {
+            val list = queueData.value.data.listTracks
+            val left = list.size - player.currentMediaItemIndex
+            return (list.size > 3 || endlessQueueOn()) && left in 0..2
+        }
+        if (!force && !needsMore()) return
+        if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED) {
+            Logger.d("Check loadMore", "loadMore")
+            loadMore()
+            return
+        }
+        queueAheadJob?.cancel()
+        queueAheadJob =
+            coroutineScope.launch {
+                withTimeoutOrNull(QUEUE_LOAD_WAIT_MS) {
+                    _queueData.first { it.queueState != QueueData.StateSource.STATE_INITIALIZING }
+                }
+                if (force || needsMore()) {
+                    Logger.d("Check loadMore", "loadMore after the queue finished loading")
+                    loadMore()
+                }
+            }
     }
 
     private fun moveMediaItem(
@@ -1178,7 +1240,12 @@ class JvmMediaPlayerHandlerImpl(
 
             PlayerEvent.Next -> {
                 resetCrossfade()
-                player.seekToNext()
+                if (player.hasNextMediaItem()) {
+                    player.seekToNext()
+                } else {
+                    // Fork: Next at the end of the queue fetches more and plays it when it lands.
+                    continueWhenMoreArrives("Next pressed at the end of the queue")
+                }
             }
 
             PlayerEvent.Previous -> {
@@ -1454,6 +1521,7 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun clearMediaItems() {
+        advanceWhenMore = false
         player.clearMediaItems()
     }
 
@@ -1548,11 +1616,13 @@ class JvmMediaPlayerHandlerImpl(
         // Separate local and remote data
         // Local Add Prefix to PlaylistID to differentiate between local and remote
         // Local: LC-PlaylistID
-        val playlistId = _queueData.value.data.playlistId ?: return
+        // Fork: a queue with no playlist id (one song, a mix, a list built on the device) still has
+        // an end that endless queue must carry on from, so a missing id no longer stops it here.
+        val playlistId = _queueData.value.data.playlistId
         Logger.w("Check loadMore", playlistId.toString())
         val continuation = _queueData.value.data.continuation
         Logger.w("Check loadMore", continuation.toString())
-        if (continuation != null) {
+        if (continuation != null && playlistId != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
                 coroutineScope.launch {
                     _queueData.update {
@@ -1769,7 +1839,12 @@ class JvmMediaPlayerHandlerImpl(
                                             .lastOrNull() ?: return@launch
                                     val radioId = "RDAMVM${lastTrack.videoId}"
                                     if (radioId == queueData.value.data.playlistId) {
-                                        Logger.w(TAG, "loadMore: Already in radio mode")
+                                        // Fork: this radio has run out. That used to end the queue
+                                        // here, still marked as loading; start a fresh one instead
+                                        // (getRelated falls back to earlier songs as seeds).
+                                        Logger.w(TAG, "loadMore: radio of ${lastTrack.videoId} ran out, starting another")
+                                        _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
+                                        getRelated(lastTrack.videoId)
                                         return@launch
                                     }
                                     _queueData.update {
@@ -1819,6 +1894,15 @@ class JvmMediaPlayerHandlerImpl(
         }
     }
 
+    private companion object QueueAhead {
+        /** How many songs of the queue are tried as radio seeds before giving up. */
+        const val RELATED_SEEDS = 4
+        const val QUEUE_LOAD_WAIT_MS = 30_000L
+
+        /** A move to the next song waits this long for it; after that a late song is only queued. */
+        const val ADVANCE_WAIT_MS = 120_000L
+    }
+
     // Fork: the song whose related songs are being fetched, so a second request for the same song
     // (the app retries after a few seconds) does not append the same radio batch twice. A request
     // for another song always goes ahead; the queue check below drops the stale one.
@@ -1840,40 +1924,53 @@ class JvmMediaPlayerHandlerImpl(
                 withTimeoutOrNull(15_000L) {
                     _queueData.first { it.queueState != QueueData.StateSource.STATE_INITIALIZING }
                 }
-                songRepository.getRelatedData(videoId).collect { response ->
+                // Fork: one song's radio can fail or come back empty. The queue must not end on that,
+                // so the songs before it in the queue are tried as seeds too, most recent first.
+                val seeds =
+                    (listOf(videoId) + _queueData.value.data.listTracks.asReversed().map { it.videoId })
+                        .filterNot { com.maxrave.domain.data.player.DirectAudio.isDirect(it) }
+                        .distinct()
+                        .take(RELATED_SEEDS)
+                var added = false
+                for (seed in seeds) {
                     // The user may have started another queue while this waited or fetched: the related
                     // songs of a track that is no longer in the queue do not belong in it.
                     if (_queueData.value.data.listTracks.none { it.videoId == videoId }) {
                         Logger.w("Radio", "Queue changed while fetching related songs for $videoId, dropping them")
-                        return@collect
+                        added = true
+                        break
                     }
-                    when (response) {
-                        is Resource.Success -> {
-                            loadMoreCatalog(response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf())
-                            _queueData.update {
-                                it.copy(
-                                    data =
-                                        it.data.copy(
-                                            continuation = response.data?.second,
-                                        ),
-                                )
-                            }
-                        }
-
-                        is Resource.Error -> {
-                            Logger.w("Radio", "Related songs failed for $videoId: ${response.message}")
-                            _queueData.update {
-                                it.copy(
-                                    queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                    data =
-                                        it.data.copy(
-                                            continuation = null,
-                                        ),
-                                )
-                            }
-                            reorderShuffledQueue(player.getCurrentMediaTimeLine())
-                        }
+                    val success = songRepository.getRelatedData(seed).lastOrNull() as? Resource.Success
+                    val inQueue = _queueData.value.data.listTracks.map { it.videoId }.toHashSet()
+                    val tracks = success?.data?.first.orEmpty().filter { it.videoId !in inQueue }
+                    if (tracks.isEmpty()) {
+                        Logger.w("Radio", "No related songs for $seed, trying the next seed")
+                        continue
                     }
+                    loadMoreCatalog(ArrayList(tracks))
+                    _queueData.update {
+                        it.copy(
+                            data =
+                                it.data.copy(
+                                    continuation = success?.data?.second,
+                                ),
+                        )
+                    }
+                    added = true
+                    break
+                }
+                if (!added) {
+                    Logger.w("Radio", "Related songs failed for every seed from $videoId")
+                    _queueData.update {
+                        it.copy(
+                            queueState = QueueData.StateSource.STATE_INITIALIZED,
+                            data =
+                                it.data.copy(
+                                    continuation = null,
+                                ),
+                        )
+                    }
+                    reorderShuffledQueue(player.getCurrentMediaTimeLine())
                 }
             } finally {
                 relatedInFlight.compareAndSet(videoId, null)
@@ -2820,6 +2917,7 @@ class JvmMediaPlayerHandlerImpl(
             PlayerConstants.STATE_ENDED -> {
                 _simpleMediaState.value = SimpleMediaState.Ended
                 Logger.d(TAG, "onPlaybackStateChanged: Ended")
+                continueWhenMoreArrives("the queue ended")
             }
 
             PlayerConstants.STATE_READY -> {
@@ -2896,16 +2994,9 @@ class JvmMediaPlayerHandlerImpl(
             // progress bar restarts with the track.
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         }
-        queueData.value.data.listTracks.let { list ->
-            if ((list.size > 3 || runBlocking { dataStoreManager.endlessQueue.first() == TRUE }) &&
-                list.size - player.currentMediaItemIndex < 3 &&
-                list.size - player.currentMediaItemIndex >= 0 &&
-                queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED
-            ) {
-                Logger.d("Check loadMore", "loadMore")
-                loadMore()
-            }
-        }
+        // Fork: a song changed, so a pending "move on when more arrives" is done or overtaken.
+        advanceWhenMore = false
+        keepQueueAhead()
         updateNextPreviousTrackAvailability()
         updateNotification()
         if (player.currentMediaItemIndex == 0) {
