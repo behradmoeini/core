@@ -502,6 +502,8 @@ class AvPlayerAdapter internal constructor(
         if (wantsVideo) {
             IosVideoDownloads.localUrl(id)?.let { return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(it)) }
         }
+        // Fork: only on another service, or turned down more than once (see BackupAudio).
+        if (!wantsVideo && BackupAudio.comesFirst(id)) backupSource(id)?.let { return it }
         downloadedAudio(id)?.let { return PlaybackSource.Engine(FileByteSource(it), NSURL.fileURLWithPath(it.toString())) }
         if (!wantsVideo) {
             cache.completeFile(id)?.let { return PlaybackSource.Engine(cache.openReader(id, null), NSURL.fileURLWithPath(it.toString())) }
@@ -520,6 +522,7 @@ class AvPlayerAdapter internal constructor(
             // The engine reads through the app's own session; the URL is only for AVPlayer's fallback,
             // so it goes through IosStreamRelay like every URL AVPlayer opens.
             val url = NSURL.URLWithString(IosStreamRelay.wrap(audio)) ?: error("Invalid stream URL")
+            BackupAudio.notUsed(id)
             return PlaybackSource.Engine(cache.openReader(id, audio), url)
         }
         // HLS combines audio/video in a format AVFoundation can decode without the separate
@@ -528,7 +531,13 @@ class AvPlayerAdapter internal constructor(
             audio ?: withContext(Dispatchers.IO) {
                 streams.getStream(dataStore, id, false, wantsVideo, muxed = true).filterNotNull().firstOrNull()
             }
-        val url = muxed?.let { NSURL.URLWithString(IosStreamRelay.wrap(it)) } ?: error("No playable stream was returned")
+        val url =
+            muxed?.let { NSURL.URLWithString(IosStreamRelay.wrap(it)) } ?: run {
+                // Fork: nothing came for the song, so another service is asked for it.
+                if (!wantsVideo) backupSource(id)?.let { return it }
+                error("No playable stream was returned")
+            }
+        if (!wantsVideo) BackupAudio.notUsed(id)
         val item = AVPlayerItem.playerItemWithURL(url)
         if (wantsVideo) {
             // The HLS playlist lists every resolution and AVPlayer picks among them, so the Media quality
@@ -540,6 +549,14 @@ class AvPlayerAdapter internal constructor(
         }
         return PlaybackSource.Video(item)
     }
+
+    /** Fork: the song as another service has it, one whole file on this device, which AVPlayer plays. */
+    private suspend fun backupSource(id: String): PlaybackSource.Video? =
+        withContext(Dispatchers.IO) { BackupAudio.start(id) }?.let { path ->
+            Logger.i(TAG, "$id plays from another service")
+            repairFragmentedDurations(path.toPath())
+            PlaybackSource.Video(AVPlayerItem.playerItemWithURL(NSURL.fileURLWithPath(path)))
+        }
 
     /** What AVPlayer plays when the engine cannot read [source]; a file gets the duration repair AVFoundation needs. */
     private fun fallbackItem(source: PlaybackSource.Engine): AVPlayerItem {
@@ -666,7 +683,7 @@ class AvPlayerAdapter internal constructor(
      * happens only once one of them is on and asks, and at most every [ANALYSIS_RETRY_MS] per track.
      */
     private fun requestAnalysis(id: String) {
-        if (DirectAudio.isDirect(id)) return
+        if (DirectAudio.isDirect(id) || BackupAudio.isOwn(id)) return
         if (analysisAskedAt[id]?.let { it.elapsedNow().inWholeMilliseconds < ANALYSIS_RETRY_MS } == true) return
         analysisAskedAt[id] = TimeSource.Monotonic.markNow()
         scope.launch(Dispatchers.Default) { cache.analysis(id, downloadedAudio(id)) }
@@ -675,7 +692,7 @@ class AvPlayerAdapter internal constructor(
     private fun prefetchNext() {
         val next = nextIndexOrNull()?.let(items::getOrNull) ?: return
         if (next.isVideo() && watchVideoEnabled) return
-        if (DirectAudio.isDirect(next.mediaId)) return
+        if (DirectAudio.isDirect(next.mediaId) || BackupAudio.isOwn(next.mediaId)) return
         if (LiveStreamRegistry.isLive(next.mediaId) || downloadedAudio(next.mediaId) != null) return
         if (cache.completeFile(next.mediaId) != null) return
         scope.launch(Dispatchers.IO) {

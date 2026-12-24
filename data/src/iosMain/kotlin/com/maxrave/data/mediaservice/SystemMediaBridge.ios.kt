@@ -27,6 +27,7 @@ import com.maxrave.ktorext.network.isLocalHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import com.maxrave.domain.data.player.SpokenWord
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -52,6 +53,18 @@ private class IosSystemMediaBridge : SystemMediaBridge {
     private var speed = 1.0
     private var artworkUrl: String? = null
     private var publishedAt: TimeSource.Monotonic.ValueTimeMark? = null
+    private var hasNext = false
+    private var hasPrevious = false
+    private var spoken = false
+
+    init {
+        scope.launch {
+            SpokenWord.isCurrent.collect {
+                spoken = it
+                applyCommands()
+            }
+        }
+    }
 
     override fun initialize(): Boolean = true
 
@@ -70,9 +83,18 @@ private class IosSystemMediaBridge : SystemMediaBridge {
             bind(commands.stopCommand) { listener.onStop() }
             bind(commands.nextTrackCommand) { listener.onNextTrack() }
             bind(commands.previousTrackCommand) { listener.onPreviousTrack() }
-            // Skip ±N s would take the places of Next and Previous on the Lock Screen.
-            commands.skipForwardCommand.enabled = false
-            commands.skipBackwardCommand.enabled = false
+            // Skip ±N s takes the places of Next and Previous on the Lock Screen, so only one pair shows.
+            // Fork: an episode or audiobook part gets 15 s back and 30 s on, as on Android; a song
+            // keeps Previous and Next.
+            commands.skipBackwardCommand.preferredIntervals = listOf(SpokenWord.SKIP_BACK_MS / 1000.0)
+            commands.skipForwardCommand.preferredIntervals = listOf(SpokenWord.SKIP_FORWARD_MS / 1000.0)
+            bind(commands.skipBackwardCommand) {
+                listener.onChangePlaybackPosition((systemElapsed() - SpokenWord.SKIP_BACK_MS / 1000.0).coerceAtLeast(0.0))
+            }
+            bind(commands.skipForwardCommand) {
+                listener.onChangePlaybackPosition(systemElapsed() + SpokenWord.SKIP_FORWARD_MS / 1000.0)
+            }
+            applyCommands()
             // The favourite button beside the controls (iOS 17.1+), mirroring the app's like.
             commands.likeCommand.localizedTitle = "Favorite"
             commands.likeCommand.localizedShortTitle = "Favorite"
@@ -139,10 +161,19 @@ private class IosSystemMediaBridge : SystemMediaBridge {
 
     override fun updateCommandsEnabled(hasNext: Boolean, hasPrevious: Boolean, canSeek: Boolean) {
         scope.launch {
-            commands.nextTrackCommand.enabled = hasNext
-            commands.previousTrackCommand.enabled = hasPrevious
+            this@IosSystemMediaBridge.hasNext = hasNext
+            this@IosSystemMediaBridge.hasPrevious = hasPrevious
             commands.changePlaybackPositionCommand.enabled = canSeek
+            applyCommands()
         }
+    }
+
+    /** Which pair the Lock Screen shows: skips for an episode or audiobook part, Previous and Next for a song. */
+    private fun applyCommands() {
+        commands.skipBackwardCommand.enabled = spoken
+        commands.skipForwardCommand.enabled = spoken
+        commands.nextTrackCommand.enabled = hasNext && !spoken
+        commands.previousTrackCommand.enabled = hasPrevious && !spoken
     }
 
     // Called on every progress tick. The duration is only known once the track has loaded, after

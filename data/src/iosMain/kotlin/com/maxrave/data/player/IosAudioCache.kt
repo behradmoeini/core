@@ -21,6 +21,7 @@
 
 package com.maxrave.data.player
 
+import com.maxrave.domain.data.player.BackupAudio
 import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.ktorext.network.AppNetwork
 import com.maxrave.ktorext.network.OfflineOnlyException
@@ -169,7 +170,7 @@ internal class IosAudioCache(
     }
 
     fun remove(videoId: String) {
-        if (DirectAudio.isDirect(videoId)) return
+        if (DirectAudio.isDirect(videoId) || BackupAudio.isOwn(videoId)) return
         scope.launch {
             lock.withLock { entries.remove(videoId)?.filler?.cancel() }
             completeFile(videoId)?.let { fileSystem().delete(it, mustExist = false) }
@@ -200,7 +201,7 @@ internal class IosAudioCache(
         videoId: String,
         remoteUrl: String,
     ) {
-        if (DirectAudio.isDirect(videoId) || completeFile(videoId) != null) return
+        if (DirectAudio.isDirect(videoId) || BackupAudio.isOwn(videoId) || completeFile(videoId) != null) return
         scope.launch { fill(videoId, remoteUrl) }
     }
 

@@ -159,6 +159,9 @@ private const val OFF_SCREEN_TICK_MS = 1_000L
 
 private const val DEVICE_VOLUME_POLL_MS = 500L
 
+/** Songs in a row that may fail to play before the queue stops trying. */
+private const val MAX_FAILED_SONGS = 3
+
 class SharedMediaPlayerHandler(
     private val dataStoreManager: DataStoreManager,
     private val songRepository: SongRepository,
@@ -2910,6 +2913,7 @@ class SharedMediaPlayerHandler(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        if (isPlaying) failedInARow = 0
         coroutineScope.launch { scrobbler.onPlayingChanged(isPlaying, player.currentPosition) }
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
@@ -3149,30 +3153,34 @@ class SharedMediaPlayerHandler(
         reportPlayerError(error)
     }
 
-    private fun reportPlayerError(error: PlayerError) {
-        when (error.errorCode) {
-            PlayerConstants.ERROR_CODE_TIMEOUT -> {
-                Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-//                if (isAppInForeground()) {
-                showToast(ToastType.PlayerError(error.errorCodeName))
-//                } else {
-//                    Logger.w("Player Error", "App is not in foreground, skipping toast")
-//                }
-                player.pause()
-            }
+    // Songs that failed one after another, with none played in between.
+    private var failedInARow = 0
 
-            else -> {
-                Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-                // The tier that gave this track its stream, as the info sheet shows it.
-                val videoId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                pushPlayerError(error.copy(source = videoId?.let { streamRepository.getExtractSource(it) }))
-//                if (isAppInForeground()) {
-                showToast(ToastType.PlayerError(error.errorCodeName))
-//                } else {
-//                    Logger.w("Player Error", "App is not in foreground, skipping toast")
-//                }
-                player.pause()
-            }
+    /**
+     * Fork, as on Android and Desktop: a song that cannot be played is skipped, and the listener is
+     * told which one. After [MAX_FAILED_SONGS] in a row the fault is not the song, so playback stops.
+     * A shared room never skips by itself: that would move everyone in it.
+     */
+    private fun reportPlayerError(error: PlayerError) {
+        Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
+        if (error.errorCode != PlayerConstants.ERROR_CODE_TIMEOUT) {
+            // The tier that gave this track its stream, as the info sheet shows it.
+            val videoId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+            pushPlayerError(error.copy(source = videoId?.let { streamRepository.getExtractSource(it) }))
+        }
+        failedInARow += 1
+        val title = player.currentMediaItem?.metadata?.title
+        val skip =
+            failedInARow < MAX_FAILED_SONGS && player.playWhenReady && player.hasNextMediaItem() &&
+                !player.crossfadeSuppressed && !_castState.value.isRemote
+        if (skip) {
+            Logger.w("Player Error", "Skipping a song that cannot be played ($failedInARow in a row)")
+            showToast(ToastType.SongSkipped(title.orEmpty()))
+            player.seekToNext()
+        } else {
+            failedInARow = 0
+            showToast(ToastType.PlayerError(title.orEmpty()))
+            player.pause()
         }
     }
 
