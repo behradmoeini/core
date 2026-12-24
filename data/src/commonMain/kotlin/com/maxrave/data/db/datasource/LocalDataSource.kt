@@ -253,6 +253,11 @@ internal class LocalDataSource(
         videoId: String,
     ) = databaseDao.updateThumbnailsSongEntity(thumbnail, videoId)
 
+    suspend fun updateTitleSongEntity(
+        title: String,
+        videoId: String,
+    ) = databaseDao.updateTitleSongEntity(title, videoId)
+
     suspend fun updateVideoTypeSongEntity(
         videoType: String,
         videoId: String,

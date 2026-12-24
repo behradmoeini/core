@@ -370,6 +370,11 @@ internal class SongRepositoryImpl(
         videoId: String,
     ): Flow<Int> = flow { emit(localDataSource.updateThumbnailsSongEntity(thumbnail, videoId)) }.flowOn(Dispatchers.IO)
 
+    override suspend fun updateTitleSongEntity(
+        title: String,
+        videoId: String,
+    ): Int = withContext(Dispatchers.IO) { localDataSource.updateTitleSongEntity(title, videoId) }
+
     override fun updateVideoTypeSongEntity(
         videoType: String,
         videoId: String,

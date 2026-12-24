@@ -364,6 +364,16 @@ interface DatabaseDao {
         artistId: List<String>?,
     )
 
+    /**
+     * Gives a stored track its corrected name. [insertSong] is IGNORE, so a row keeps the name it was first
+     * stored with. Only for a caller that knows the right one: the audiobook catalogue.
+     */
+    @Query("UPDATE song SET title = :title WHERE videoId = :videoId AND title IS NOT :title")
+    suspend fun updateTitleSongEntity(
+        title: String,
+        videoId: String,
+    ): Int
+
     @Query("UPDATE song SET canvasUrl = :canvasUrl WHERE videoId = :videoId")
     suspend fun updateCanvasUrl(
         videoId: String,
