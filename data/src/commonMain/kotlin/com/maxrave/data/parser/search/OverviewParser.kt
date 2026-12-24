@@ -41,7 +41,7 @@ private fun VideoItem.toVideo(): VideosResult {
     return VideosResult(
         artists = credit.artists,
         category = "Video",
-        duration = duration?.let { "%02d:%02d".format(it / 60, it % 60) }.orEmpty(),
+        duration = duration?.let { "${(it / 60).toString().padStart(2, '0')}:${(it % 60).toString().padStart(2, '0')}" }.orEmpty(),
         durationSeconds = duration ?: 0,
         resultType = if (isLive) LIVE_RESULT_TYPE else "Video",
         thumbnails = listOf(Thumbnail(306, Regex("([wh])120").replace(thumbnail, "$1544"), 544)),

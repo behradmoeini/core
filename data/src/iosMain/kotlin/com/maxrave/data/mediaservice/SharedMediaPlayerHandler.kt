@@ -2301,6 +2301,18 @@ class SharedMediaPlayerHandler(
         _currentSongIndex.value = index
     }
 
+    // Fork: several songs at once, to play right after the current one in the order given. On an empty
+    // queue they become the queue and play.
+    override suspend fun addToQueue(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        if (queueData.value.data.listTracks.isEmpty()) {
+            loadMoreCatalog(ArrayList(tracks))
+            return
+        }
+        // Each one goes in as the next song, so the last is put in first.
+        tracks.asReversed().forEach { playNext(it) }
+    }
+
     override suspend fun playNext(track: Track) {
         _queueData.update {
             it.copy(
