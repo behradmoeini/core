@@ -21,6 +21,7 @@
 
 package com.maxrave.data.player
 
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.ktorext.network.AppNetwork
 import com.maxrave.ktorext.network.OfflineOnlyException
 import com.maxrave.ktorext.network.isLocalHost
@@ -138,12 +139,15 @@ internal class IosAudioCache(
     suspend fun partialItag(videoId: String): Int? =
         if (hasPartial(videoId)) lock.withLock { entries[videoId]?.itag } else null
 
-    fun completeFile(videoId: String): Path? = (directory / (key(videoId) + COMPLETE)).takeIf { fileSystem().exists(it) }
+    // Fork: an episode or audiobook file is never cached here. Its id carries its whole address, so
+    // the name made from it is far longer than a file name may be, and the engine cannot read MP3.
+    fun completeFile(videoId: String): Path? =
+        if (DirectAudio.isDirect(videoId)) null else (directory / (key(videoId) + COMPLETE)).takeIf { fileSystem().exists(it) }
 
     private fun partialFile(videoId: String): Path = directory / (key(videoId) + PARTIAL)
 
     /** Whether part of [videoId] is cached in this run; its next link must then be in the same quality. */
-    fun hasPartial(videoId: String): Boolean = fileSystem().exists(partialFile(videoId))
+    fun hasPartial(videoId: String): Boolean = !DirectAudio.isDirect(videoId) && fileSystem().exists(partialFile(videoId))
 
     /** Every track whose whole audio is cached. */
     fun cachedIds(): List<String> =
@@ -165,6 +169,7 @@ internal class IosAudioCache(
     }
 
     fun remove(videoId: String) {
+        if (DirectAudio.isDirect(videoId)) return
         scope.launch {
             lock.withLock { entries.remove(videoId)?.filler?.cancel() }
             completeFile(videoId)?.let { fileSystem().delete(it, mustExist = false) }
@@ -195,7 +200,7 @@ internal class IosAudioCache(
         videoId: String,
         remoteUrl: String,
     ) {
-        if (completeFile(videoId) != null) return
+        if (DirectAudio.isDirect(videoId) || completeFile(videoId) != null) return
         scope.launch { fill(videoId, remoteUrl) }
     }
 
@@ -411,6 +416,7 @@ internal class IosAudioCache(
         downloaded: Path?,
     ): TrackAnalysis? {
         analyses.value[videoId]?.let { return it }
+        if (DirectAudio.isDirect(videoId)) return null
         var source = downloaded?.takeIf { fileSystem().exists(it) } ?: completeFile(videoId)
         while (source == null) {
             val entry = entry(videoId) ?: return null

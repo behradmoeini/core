@@ -20,6 +20,7 @@
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.UnsafeNumber::class)
 package com.maxrave.data.player
 
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.ktorext.network.AppNetwork
 import com.maxrave.ktorext.network.OfflineOnlyException
 import com.maxrave.ktorext.network.answerProxyChallenge
@@ -47,8 +48,26 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import com.maxrave.domain.data.entities.PendingDownloadEntity
 
-internal fun audioDownloadPath(videoId: String): Path =
-    (fileDir() + "/downloads").toPath() / (videoId.encodeUtf8().base64Url().trimEnd('=') + ".m4a")
+internal fun audioDownloadPath(videoId: String): Path {
+    val folder = (fileDir() + "/downloads").toPath()
+    // Fork: an episode's id carries its whole address, far longer than a file name may be, and its file
+    // is whatever the publisher serves (mostly MP3), which AVPlayer tells by the ending. So it gets a
+    // short name of its own and keeps its ending.
+    if (DirectAudio.isDirect(videoId)) return folder / (DirectAudio.fileNameOf(videoId) + directAudioEnding(videoId))
+    return folder / (videoId.encodeUtf8().base64Url().trimEnd('=') + ".m4a")
+}
+
+private const val DIRECT_FILE_PREFIX = "episode-"
+private val DIRECT_ENDINGS = listOf(".mp3", ".m4a", ".m4b", ".aac", ".mp4", ".wav", ".flac")
+
+private fun directAudioEnding(videoId: String): String {
+    val path = DirectAudio.urlOf(videoId).orEmpty().substringBefore('?').substringBefore('#').lowercase()
+    return DIRECT_ENDINGS.firstOrNull { path.endsWith(it) } ?: ".mp3"
+}
+
+/** The finished file of the download [key] names: an episode's key already carries its ending. */
+private fun finishedDownloadName(key: String): String =
+    if (key.startsWith(DIRECT_FILE_PREFIX) && DIRECT_ENDINGS.any { key.endsWith(it) }) key else "$key.m4a"
 
 internal class IosDownloads(
     private val dataStore: DataStoreManager,
@@ -185,6 +204,7 @@ internal class IosDownloads(
                 // Heard in full already: the player cache holds the same AAC file, so no second download.
                 // Through a staged file like a download: a copy cut short (a full disk) must never sit at
                 // the target, which Retry takes as a finished audio file.
+                // (An episode is never in the player cache: completeFile answers null for it.)
                 cache.completeFile(videoId)?.let { cached ->
                     withContext(Dispatchers.IO) {
                         val staged = stagedPathFor(target)
@@ -207,7 +227,8 @@ internal class IosDownloads(
                 download(url, target)
                 ensureActive()
                 showDownloadingAudioSaved(videoId)
-                downloadVideoIfWanted(videoId, title, thumbnail)
+                // Fork: an episode has no video; asked for one, the resolver would hand its audio back.
+                if (!DirectAudio.isDirect(videoId)) downloadVideoIfWanted(videoId, title, thumbnail)
                 publish(videoId, DownloadHandler.STATE_COMPLETED, DownloadState.STATE_DOWNLOADED)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
@@ -426,7 +447,8 @@ internal class IosDownloads(
     }
     private suspend fun downloadedIds(): List<String> = withContext(Dispatchers.IO) {
         fileSystem().listOrNull((fileDir() + "/downloads").toPath()).orEmpty()
-            .filter { it.name.endsWith(".m4a") }
+            // Fork: an episode's file name does not hold its id; its row in the library says it is here.
+            .filter { it.name.endsWith(".m4a") && !it.name.startsWith(DIRECT_FILE_PREFIX) }
             .mapNotNull { it.name.removeSuffix(".m4a").decodeBase64()?.utf8() }
     }
 
@@ -656,7 +678,7 @@ internal class BackgroundDownloadSession :
         if (!manager.moveItemAtPath(path, destination.toString(), null)) return
         if (waiting == null) {
             // Nobody waits (the app was relaunched for this): commit the download now.
-            fileSystem().atomicMove(destination, downloads / "$key.m4a")
+            fileSystem().atomicMove(destination, downloads / finishedDownloadName(key))
         }
         saved += description
     }

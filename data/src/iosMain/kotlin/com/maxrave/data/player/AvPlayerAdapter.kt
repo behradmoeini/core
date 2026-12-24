@@ -490,6 +490,15 @@ class AvPlayerAdapter internal constructor(
         wantsVideo: Boolean,
     ): PlaybackSource {
         val id = media.mediaId
+        // Fork: an episode or audiobook part is a plain file on the web (mostly MP3). The engine reads
+        // only YouTube's AAC and the cache cannot name it, so AVPlayer plays it: the downloaded file
+        // when there is one, else straight from its address.
+        if (DirectAudio.isDirect(id)) {
+            downloadedAudio(id)?.let { return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(NSURL.fileURLWithPath(it.toString()))) }
+            val address = DirectAudio.urlOf(id) ?: error("No playable stream was returned")
+            val url = NSURL.URLWithString(IosStreamRelay.wrap(address)) ?: error("Invalid stream URL")
+            return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(url))
+        }
         if (wantsVideo) {
             IosVideoDownloads.localUrl(id)?.let { return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(it)) }
         }
@@ -608,6 +617,10 @@ class AvPlayerAdapter internal constructor(
         val request = ++generation
         pendingSeekPosition = position.coerceAtLeast(0)
         val media = currentMediaItem ?: return
+        // Fork: an episode or audiobook part starts where it was left, as on Android and Desktop.
+        if (pendingSeekPosition == 0L && DirectAudio.isDirect(media.mediaId)) {
+            pendingSeekPosition = SpokenWord.startPositionOf(media.mediaId)
+        }
         val wantsVideo = watchVideoEnabled && media.isVideo()
         currentDeck.stop()
         // Idle until the track is ready: a running engine renders silence for nothing.
@@ -653,6 +666,7 @@ class AvPlayerAdapter internal constructor(
      * happens only once one of them is on and asks, and at most every [ANALYSIS_RETRY_MS] per track.
      */
     private fun requestAnalysis(id: String) {
+        if (DirectAudio.isDirect(id)) return
         if (analysisAskedAt[id]?.let { it.elapsedNow().inWholeMilliseconds < ANALYSIS_RETRY_MS } == true) return
         analysisAskedAt[id] = TimeSource.Monotonic.markNow()
         scope.launch(Dispatchers.Default) { cache.analysis(id, downloadedAudio(id)) }
@@ -661,6 +675,7 @@ class AvPlayerAdapter internal constructor(
     private fun prefetchNext() {
         val next = nextIndexOrNull()?.let(items::getOrNull) ?: return
         if (next.isVideo() && watchVideoEnabled) return
+        if (DirectAudio.isDirect(next.mediaId)) return
         if (LiveStreamRegistry.isLive(next.mediaId) || downloadedAudio(next.mediaId) != null) return
         if (cache.completeFile(next.mediaId) != null) return
         scope.launch(Dispatchers.IO) {
@@ -1164,8 +1179,14 @@ class AvPlayerAdapter internal constructor(
         listeners.toList().forEach { it.onSeeked(position) }
     }
     override fun seekTo(mediaItemIndex: Int, positionMs: Long) = mutate { select(mediaItemIndex, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK, positionMs) }
-    override fun seekBack() = seekTo((currentPosition - 10_000).coerceAtLeast(0))
-    override fun seekForward() = seekTo(if (duration > 0) (currentPosition + 10_000).coerceAtMost(duration) else currentPosition + 10_000)
+    // Fork: speech skips 15 s back and 30 s on, as on Android and Desktop.
+    private val spokenNow: Boolean get() = DirectAudio.isDirect(currentMediaItem?.mediaId)
+
+    override fun seekBack() = seekTo((currentPosition - if (spokenNow) SpokenWord.SKIP_BACK_MS else 10_000L).coerceAtLeast(0))
+    override fun seekForward() {
+        val step = if (spokenNow) SpokenWord.SKIP_FORWARD_MS else 10_000L
+        seekTo(if (duration > 0) (currentPosition + step).coerceAtMost(duration) else currentPosition + step)
+    }
     override fun seekToNext() = mutate { next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) }
     override fun seekToPrevious() { if (currentPosition > 3_000) seekTo(0) else seekToPreviousMediaItem() }
     override fun seekToPreviousMediaItem() = mutate {

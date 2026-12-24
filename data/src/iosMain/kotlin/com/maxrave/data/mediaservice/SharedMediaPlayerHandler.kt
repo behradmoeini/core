@@ -19,6 +19,8 @@
 
 package com.maxrave.data.mediaservice
 
+import com.maxrave.domain.data.player.SpokenWord
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.common.ASC
 import com.maxrave.common.CUSTOM_ORDER
 import com.maxrave.common.Config.ALBUM_CLICK
@@ -422,6 +424,8 @@ class SharedMediaPlayerHandler(
         getSkipSegmentsJob = Job()
         getFormatJob = Job()
         jobWatchtime = Job()
+        // Fork: where each episode and audiobook part was left.
+        backgroundScope.launch { SpokenWord.load(dataStoreManager) }
         coroutineScope.launch { skipSilent = dataStoreManager.skipSilent.first() == TRUE }
         // Collected rather than read once like the settings around it: the equalizer is adjusted
         // while music is playing, and a curve that only takes effect after a restart is useless
@@ -769,11 +773,14 @@ class SharedMediaPlayerHandler(
                                     }
                                 }
                             }
-                            songRepository.updateSongInLibrary(now(), songEntity.videoId).singleOrNull().let {
-                                Logger.d(TAG, "getDataOfNowPlayingState: $it")
+                            // Fork: an episode is not a song, so it stays out of recently and most played.
+                            if (!DirectAudio.isDirect(videoId)) {
+                                songRepository.updateSongInLibrary(now(), songEntity.videoId).singleOrNull().let {
+                                    Logger.d(TAG, "getDataOfNowPlayingState: $it")
+                                }
+                                // One about to be skipped is not a play, or it would climb into Most played.
+                                if (!dislikedSongs.isUnwanted(songEntity)) songRepository.updateListenCount(songEntity.videoId)
                             }
-                            // One about to be skipped is not a play, or it would climb into Most played.
-                            if (!dislikedSongs.isUnwanted(songEntity)) songRepository.updateListenCount(songEntity.videoId)
                             songEntity.copy(thumbnails = thumbUrl)
                         } else {
                             _controlState.update { it.copy(isLiked = false) }
@@ -846,6 +853,9 @@ class SharedMediaPlayerHandler(
                             }
                         }
                     }
+                // Fork: SponsorBlock and YouTube's format and watch-time data do not exist for an
+                // episode (a plain audio file).
+                if (DirectAudio.isDirect(videoId)) return@launch
                 if (dataStoreManager.sponsorBlockEnabled.first() == TRUE) {
                     getSkipSegments(videoId)
                 }
@@ -1055,6 +1065,33 @@ class SharedMediaPlayerHandler(
             }
     }
 
+    // Fork: where the episode or chapter playing now is, as of the last tick, or -1. Kept here because
+    // by the time a change of track is announced the player already answers for the next one.
+    private var spokenPositionMs = -1L
+    private var spokenDurationMs = 0L
+    private var sinceSpokenNoteMs = 0L
+
+    private fun trackSpokenPosition(elapsedMs: Long) {
+        val id = player.currentMediaItem?.mediaId
+        // Two answers for a moment while tracks change: then neither position is trusted.
+        if (!DirectAudio.isDirect(id) || id != nowPlayingState.value.mediaItem.mediaId || !player.isPlaying) return
+        spokenPositionMs = player.currentPosition
+        spokenDurationMs = player.duration
+        sinceSpokenNoteMs += elapsedMs
+        if (sinceSpokenNoteMs >= 5_000L) noteSpokenPosition(save = false)
+    }
+
+    private fun noteSpokenPosition(save: Boolean) {
+        sinceSpokenNoteMs = 0L
+        if (spokenPositionMs < 0L) return
+        SpokenWord.note(nowPlayingState.value.mediaItem.mediaId, spokenPositionMs, spokenDurationMs)
+        if (save) saveSpokenProgress()
+    }
+
+    private fun saveSpokenProgress() {
+        backgroundScope.launch { SpokenWord.save(dataStoreManager) }
+    }
+
     // Region: Override functions
     override fun startProgressUpdate() {
         // Cancel any previous loop first: both onIsPlayingChanged(true) and PlayerEvent.PlayPause
@@ -1088,10 +1125,14 @@ class SharedMediaPlayerHandler(
                     heardTrack.onTick()
                     _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(player.currentPosition))
                     updateMacOSElapsedTime()
+                    trackSpokenPosition(intervalMs)
                     sinceLastPositionSaveMs += intervalMs
-                    if (sinceLastPositionSaveMs >= positionPersistIntervalMs) {
+                    // Fork: every save rewrites the whole settings file, so hours of speech save less often.
+                    val spoken = SpokenWord.isCurrent.value
+                    if (sinceLastPositionSaveMs >= if (spoken) SpokenWord.SAVE_INTERVAL_MS else positionPersistIntervalMs) {
                         sinceLastPositionSaveMs = 0
                         mayBeSaveRecentPosition()
+                        if (spoken) noteSpokenPosition(save = true)
                         if (player.isPlaying) saveLongTrackPosition()
                         // Riding the existing 5s tick instead of adding one: the scrobble point is
                         // half the track or four minutes, so five seconds of granularity is plenty
@@ -1266,6 +1307,8 @@ class SharedMediaPlayerHandler(
     override fun toggleRadio() {
         coroutineScope.launch {
             val currentSong = nowPlayingState.value.songEntity ?: return@launch
+            // Fork: YouTube has no radio for an episode.
+            if (DirectAudio.isDirect(currentSong.videoId)) return@launch
             Logger.d(TAG, "toggleRadio: ${currentSong.title}")
             songRepository
                 .getRadioFromEndpoint(
@@ -1380,6 +1423,8 @@ class SharedMediaPlayerHandler(
     private fun saveLongTrackPosition() {
         val state = nowPlayingState.value
         val song = state.songEntity ?: return
+        // Fork: an episode or audiobook part keeps its place in SpokenWord; saved here too it would be sought twice.
+        if (DirectAudio.isDirect(song.videoId)) return
         // For a moment after a track change the row is still the previous track's.
         if (state.mediaItem.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO) != song.videoId) return
         val position = (simpleMediaState.value as? SimpleMediaState.Progress)?.progress ?: return
@@ -1778,10 +1823,12 @@ class SharedMediaPlayerHandler(
         ) {
             // Replay Mix is a radio: once its list runs out it goes on with the radio of its last
             // track, whether or not Endless queue is on.
-            Logger.w(TAG, "loadMore: Endless Queue")
             val lastTrack =
                 queueData.value.data.listTracks
                     .lastOrNull() ?: return
+            // Fork: an episode has no YouTube radio; a queue of episodes ends where it ends.
+            if (DirectAudio.isDirect(lastTrack.videoId)) return
+            Logger.w(TAG, "loadMore: Endless Queue")
             _queueData.update {
                 it.copy(
                     queueState = QueueData.StateSource.STATE_INITIALIZED,
@@ -1803,6 +1850,8 @@ class SharedMediaPlayerHandler(
     }
 
     override fun getRelated(videoId: String) {
+        // Fork: an episode has no YouTube radio.
+        if (DirectAudio.isDirect(videoId)) return
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         // Downloaded music only: a radio comes from YouTube, so a song picked on its own plays alone.
         if (AppNetwork.current.offlineOnly) return
@@ -2742,6 +2791,8 @@ class SharedMediaPlayerHandler(
             }
             discordRPC = null
             // Save state first
+            noteSpokenPosition(save = false)
+            if (SpokenWord.isCurrent.value) runBlocking { SpokenWord.save(dataStoreManager) }
             mayBeSaveRecentSong(true)
             mayBeSavePlaybackState()
 
@@ -2833,6 +2884,12 @@ class SharedMediaPlayerHandler(
             PlayerConstants.STATE_ENDED -> {
                 _simpleMediaState.value = SimpleMediaState.Ended
                 Logger.d(TAG, "onPlaybackStateChanged: Ended")
+                // Fork: an episode heard to its end starts from the beginning next time.
+                nowPlayingState.value.mediaItem.mediaId.takeIf(DirectAudio::isDirect)?.let { id ->
+                    SpokenWord.markFinished(id)
+                    spokenPositionMs = -1L
+                    saveSpokenProgress()
+                }
             }
 
             PlayerConstants.STATE_READY -> {
@@ -2861,6 +2918,7 @@ class SharedMediaPlayerHandler(
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
             stopProgressUpdate()
+            noteSpokenPosition(save = true)
             mayBeSaveRecentSong()
             saveLongTrackPosition()
             mayBeSavePlaybackState()
@@ -2873,6 +2931,11 @@ class SharedMediaPlayerHandler(
     }
 
     override fun onSeeked(positionMs: Long) {
+        // Fork: a paused episode moved by hand has no tick to keep the new place.
+        if (spokenPositionMs >= 0L && player.currentMediaItem?.mediaId == nowPlayingState.value.mediaItem.mediaId) {
+            spokenPositionMs = positionMs
+            noteSpokenPosition(save = !player.isPlaying)
+        }
         // Paused, the progress ticker is stopped, so nothing else tells the UI the position moved:
         // every seek bar, clock and lyric line would wait for play to catch up (#2480). Unlike the
         // Android twin there is no Discord refresh here: each seek branch already does it.
@@ -2902,6 +2965,11 @@ class SharedMediaPlayerHandler(
             mayBeTrackingListeningLocal(lastPlayed, currentState.progress)
         }
         Logger.w(TAG, "Smooth Switching Transition Current Position: ${player.currentPosition}")
+        // Fork: the episode being left keeps its place; the speed follows the kind of audio coming.
+        noteSpokenPosition(save = true)
+        spokenPositionMs = -1L
+        spokenDurationMs = 0L
+        SpokenWord.setCurrent(mediaItem?.mediaId)
         mayBeNormalizeVolume()
         Logger.w(TAG, "REASON onMediaItemTransition: $reason")
         Logger.d(TAG, "Media Item Transition Media Item: ${mediaItem?.metadata?.title}")
@@ -2955,7 +3023,8 @@ class SharedMediaPlayerHandler(
     ) {
         coroutineScope.launch {
             val trackingEnabled = dataStoreManager.localTrackingEnabled.first() == TRUE
-            if (!trackingEnabled) {
+            // Fork: episodes stay out of the music analytics (top songs, Wrapped, mixes).
+            if (!trackingEnabled || DirectAudio.isDirect(song.videoId)) {
                 return@launch
             }
             val percent = (currentPositionMillis / (song.durationSeconds * 1000f))
