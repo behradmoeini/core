@@ -408,7 +408,7 @@ internal class PlaylistRepositoryImpl(
                                                 Logger.w("getPlaylistData", "dataMore: ${this.size}")
                                             }?.mapNotNull {
                                                 NextPage.fromMusicResponsiveListItemRenderer(
-                                                    it.musicResponsiveListItemRenderer ?: return@mapNotNull null,
+                                                    it.musicResponsiveListItemRenderer?.takeUnless { row -> row.isUnavailable } ?: return@mapNotNull null,
                                                 )
                                             } ?: emptyList()
                                     listContent.addAll(dataMore.map { it.toTrack() })

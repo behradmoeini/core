@@ -585,7 +585,7 @@ internal class SongRepositoryImpl(
                                         Logger.w(TAG, "getContinueTrack -> dataMore: ${this.size}")
                                     }?.mapNotNull {
                                         NextPage.fromMusicResponsiveListItemRenderer(
-                                            it.musicResponsiveListItemRenderer ?: return@mapNotNull null,
+                                            it.musicResponsiveListItemRenderer?.takeUnless { row -> row.isUnavailable } ?: return@mapNotNull null,
                                         )
                                     } ?: emptyList()
                             newContinuation =

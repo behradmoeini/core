@@ -383,6 +383,9 @@ sealed class ToastType(
 ) {
     data object ExplicitContent : ToastType()
 
+    /** There is no network and the song is not on the device; it plays once the network is back. */
+    data object WaitingForNetwork : ToastType()
+
     /** Playback stopped because [title] could not be played. */
     data class PlayerError(
         val title: String,

@@ -177,7 +177,9 @@ internal fun findSongColumns(data: MusicResponsiveListItemRenderer): SongColumns
             when (classifySongRun(run)) {
                 SongRunType.DURATION -> durationIndex = index
                 // Remember only the first one; later unlinked columns are metadata, not artists.
-                else -> if (unrecognizedIndex == null) unrecognizedIndex = index
+                // Column 0 is the title: a greyed-out row has no link on it, and it was then taken
+                // for the artist, so the song's name showed twice.
+                else -> if (unrecognizedIndex == null && index != 0) unrecognizedIndex = index
             }
             continue
         }

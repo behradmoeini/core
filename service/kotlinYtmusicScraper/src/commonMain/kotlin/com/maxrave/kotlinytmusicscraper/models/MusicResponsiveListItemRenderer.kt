@@ -25,7 +25,12 @@ data class MusicResponsiveListItemRenderer(
     val playlistItemData: PlaylistItemData?,
     val overlay: Overlay?,
     val navigationEndpoint: NavigationEndpoint?,
+    val musicItemRendererDisplayPolicy: String? = null,
 ) {
+    /** Greyed out by YouTube: still in the list, but it cannot be played (removed, or not in this country). */
+    val isUnavailable: Boolean
+        get() = musicItemRendererDisplayPolicy == "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
+
     /** A broadcast on air right now, as YouTube marks it with its LIVE chip on search and playlist rows. */
     val isLive: Boolean
         get() = badges?.any { it.liveBadgeRenderer != null } == true

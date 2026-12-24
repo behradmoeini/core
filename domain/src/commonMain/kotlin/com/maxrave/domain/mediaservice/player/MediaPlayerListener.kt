@@ -29,6 +29,9 @@ interface MediaPlayerListener {
 
     fun onPlayerError(error: PlayerError) {}
 
+    /** The song cannot load without a network; the player holds it and goes on by itself once there is one. */
+    fun onWaitingForNetwork() {}
+
     fun shouldOpenOrCloseEqualizerIntent(shouldOpen: Boolean) {}
 
     fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean, list: List<GenericMediaItem>) {}

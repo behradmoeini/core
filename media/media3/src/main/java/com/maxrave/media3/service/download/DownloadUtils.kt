@@ -79,7 +79,10 @@ internal class DownloadUtils(
                     if (sameQuality) key else "download:$key"
                 }.setCacheWriteDataSinkFactory(null)
                 .setUpstreamDataSourceFactory(
-                    OkHttpDataSource.Factory(mediaHttpClient),
+                    RangedDataSource.Factory(OkHttpDataSource.Factory(mediaHttpClient)) { mediaId ->
+                        Logger.w("Stream", "Address of $mediaId was turned down, the next try gets a new one")
+                        runBlocking { streamRepository.invalidateFormat(mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)) }
+                    },
                 ),
         ) { dataSpec ->
             val mediaId = dataSpec.key ?: error("No media id")

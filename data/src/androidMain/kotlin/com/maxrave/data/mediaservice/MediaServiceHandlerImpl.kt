@@ -3277,6 +3277,8 @@ internal class MediaServiceHandlerImpl(
         Logger.d(TAG, "onTracksChanged: ${tracks.groups.size}")
     }
 
+    override fun onWaitingForNetwork() = showToast(ToastType.WaitingForNetwork)
+
     // Songs that failed one after another, with none played in between.
     private var failedInARow = 0
 

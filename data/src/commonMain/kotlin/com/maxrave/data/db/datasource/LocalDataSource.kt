@@ -478,6 +478,8 @@ internal class LocalDataSource(
 
     fun observeLocalPlaylists() = databaseDao.observeLocalPlaylists()
 
+    fun observeLocalPlaylistPictures() = databaseDao.observeLocalPlaylistPictures()
+
     fun observeSavedPlaylists() = databaseDao.observeSavedPlaylists()
 
     fun observeSavedAlbums() = databaseDao.observeSavedAlbums()

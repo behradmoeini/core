@@ -15,6 +15,9 @@ interface LibraryRepository {
     /** The playlists made or imported on this device. */
     fun localPlaylists(): Flow<List<LocalPlaylistEntity>>
 
+    /** By playlist id: the pictures a playlist of [localPlaylists] shows when it has none of its own, one or four. */
+    fun localPlaylistPictures(): Flow<Map<Long, List<String>>>
+
     /** YouTube playlists that were saved or downloaded. */
     fun savedPlaylists(): Flow<List<PlaylistEntity>>
 

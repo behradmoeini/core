@@ -3708,6 +3708,7 @@ internal class CrossfadeExoPlayerAdapter(
         positionMs: Long,
     ) {
         Logger.w(TAG, "Network error on $videoId at ${positionMs}ms, online=${isOnline()}: waiting to reload")
+        if (!isOnline() && internalPlayWhenReady) listeners.forEach { it.onWaitingForNetwork() }
         transitionToState(InternalState.PREPARING)
         if (!cachedIsLoading) {
             cachedIsLoading = true

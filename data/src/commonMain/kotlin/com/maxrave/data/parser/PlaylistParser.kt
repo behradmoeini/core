@@ -256,7 +256,9 @@ internal fun parsePlaylistData(
         }
         Logger.d("PlaylistParser", "description: $description")
         val listTrack: MutableList<Track> = arrayListOf()
-        for (content in listContent) {
+        // Songs YouTube greys out only ever fail when tapped; like Spotify, the list leaves them out.
+        val playable = listContent.filterNot { it.musicResponsiveListItemRenderer?.isUnavailable == true }
+        for (content in playable) {
             val renderer = content.musicResponsiveListItemRenderer
             // Identify the columns from each one's own pageType instead of assuming an order —
             // see SongRunParser. This is what makes the album name real rather than a placeholder,
@@ -349,7 +351,7 @@ internal fun parsePlaylistData(
             privacy = "PUBLIC",
             thumbnails = listThumbnails,
             title = title,
-            trackCount = if (trackCount == 0) listContent.size else trackCount,
+            trackCount = if (trackCount == 0) playable.size else (trackCount - (listContent.size - playable.size)).coerceAtLeast(playable.size),
             tracks = listTrack,
             year = year,
         )

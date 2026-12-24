@@ -7,6 +7,7 @@ import androidx.room.RawQuery
 import androidx.room.RoomRawQuery
 import androidx.room.Transaction
 import androidx.room.Update
+import com.maxrave.domain.data.model.library.PlaylistSongPicture
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
@@ -732,6 +733,15 @@ interface DatabaseDao {
 
     @Query("SELECT * FROM local_playlist ORDER BY inLibrary DESC")
     fun observeLocalPlaylists(): Flow<List<LocalPlaylistEntity>>
+
+    // The first twelve songs of each: an album in a row has one picture, and four different ones are wanted.
+    @Query(
+        "SELECT p.playlistId AS playlistId, s.thumbnails AS thumbnail FROM pair_song_local_playlist p " +
+            "JOIN song s ON s.videoId = p.songId WHERE s.thumbnails IS NOT NULL AND p.id IN " +
+            "(SELECT q.id FROM pair_song_local_playlist q WHERE q.playlistId = p.playlistId ORDER BY q.position LIMIT 12) " +
+            "ORDER BY p.playlistId, p.position",
+    )
+    fun observeLocalPlaylistPictures(): Flow<List<PlaylistSongPicture>>
 
     @Query("SELECT * FROM playlist WHERE liked = 1 OR downloadState = 3")
     fun observeSavedPlaylists(): Flow<List<PlaylistEntity>>
