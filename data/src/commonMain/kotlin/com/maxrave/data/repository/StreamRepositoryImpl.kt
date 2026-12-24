@@ -188,11 +188,12 @@ internal class StreamRepositoryImpl(
                             ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
                     val audioFormat =
-                        formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
-                            formatList.find { it.itag == audioTwinItag }
-                        } else {
-                            formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
-                        }
+                        formatList.find { it.itag == itag }
+                            ?: audioTwinItag?.let { twin -> formatList.find { it.itag == twin } }
+                            // "High" on an account without Premium: the best sound it does have, not
+                            // whatever stream happens to come last in the list.
+                            ?: formatList.find { it.itag == ITAG.AUDIO_OPUS_MEDIUM }
+                            ?: formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
                     var format =
                         if (isVideo) {
                             videoFormat

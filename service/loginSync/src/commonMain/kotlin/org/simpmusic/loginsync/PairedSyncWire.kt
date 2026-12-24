@@ -117,7 +117,7 @@ internal data class KnockReply(
     val revoked: Boolean = false,
 )
 
-/** What the pairing QR carries: `simpmusic://sync-pair?h=<ip>&p=<port>&k=<base64url one-time key>`. */
+/** What the pairing QR carries: `listen://sync-pair?h=<ip>&p=<port>&k=<base64url one-time key>`. */
 class SyncPairInvite(
     val hosts: List<String>,
     val port: Int,
@@ -126,10 +126,13 @@ class SyncPairInvite(
     fun toUri(): String = "$PREFIX?h=${hosts.joinToString(",")}&p=$port&k=${Base64.UrlSafe.encode(key)}"
 
     companion object {
-        private const val PREFIX = "simpmusic://sync-pair"
+        private const val PREFIX = "listen://sync-pair"
+
+        /** What builds before 2026-12-24 wrote; a TV or computer not updated yet still shows it. */
+        private const val OLD_PREFIX = "simpmusic://sync-pair"
 
         fun parse(text: String): SyncPairInvite? {
-            if (!text.startsWith("$PREFIX?")) return null
+            if (!text.startsWith("$PREFIX?") && !text.startsWith("$OLD_PREFIX?")) return null
             val params =
                 text
                     .substringAfter('?')

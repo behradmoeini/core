@@ -20,6 +20,18 @@ class LoginSyncTest {
         assertContentEquals(key, parsed.key)
     }
 
+    /** The code is a link the phone's own camera opens, so it must carry a scheme Listen answers to. */
+    @Test
+    fun theCodeIsAListenLinkAndTheOldOneStillWorks() {
+        val uri = LoginSyncInvite(listOf("192.168.1.5"), 51234, LoginSyncCipher.newKey()).toUri()
+        assertTrue(uri.startsWith("listen://sign-in?"))
+        assertNotNull(LoginSyncInvite.parse(uri.replace("listen://sign-in", "simpmusic://login-sync")))
+        val pair = SyncPairInvite(listOf("192.168.1.5"), 48517, LoginSyncCipher.newKey()).toUri()
+        assertTrue(pair.startsWith("listen://sync-pair?"))
+        assertNotNull(SyncPairInvite.parse(pair.replace("listen://", "simpmusic://")))
+        assertNull(LoginSyncInvite.parse(pair))
+    }
+
     @Test
     fun anyOtherQrIsIgnored() {
         assertNull(LoginSyncInvite.parse("https://simpmusic.org"))
