@@ -63,6 +63,8 @@ import com.maxrave.domain.mediaservice.handler.RadioQueueTrim
 import com.maxrave.domain.mediaservice.handler.RepeatState
 import com.maxrave.domain.mediaservice.handler.SimpleMediaState
 import com.maxrave.domain.mediaservice.handler.SleepTimerState
+import com.maxrave.domain.data.player.AppOnScreen
+import com.maxrave.domain.mediaservice.handler.SavedQueueSource
 import com.maxrave.domain.mediaservice.handler.ToastType
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
@@ -104,6 +106,8 @@ import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.single
 import kotlinx.coroutines.flow.singleOrNull
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -225,9 +229,11 @@ internal class MediaServiceHandlerImpl(
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var secondLoudnessEnhancer: LoudnessEnhancer? = null
 
-    private var skipSilent = false
-
+    @Volatile
     private var normalizeVolume = false
+
+    /** Whether the player is still fetching the song it was asked to play. */
+    private var isLoadingNow = false
 
     /** Written by the equalizer-type collector; read on the player's thread by [shouldOpenOrCloseEqualizerIntent]. */
     @Volatile
@@ -346,7 +352,6 @@ internal class MediaServiceHandlerImpl(
         getSkipSegmentsJob = Job()
         getFormatJob = Job()
         jobWatchtime = Job()
-        skipSilent = runBlocking { dataStoreManager.skipSilent.first() == TRUE }
         // Collected rather than read once like the settings around it: the equalizer is adjusted
         // while music is playing, and a curve that only takes effect after a restart is useless
         // for judging what you just changed.
@@ -438,37 +443,49 @@ internal class MediaServiceHandlerImpl(
                 }
             }.distinctUntilChanged().collect { player.setEightD(it) }
         }
-        normalizeVolume =
-            runBlocking { dataStoreManager.normalizeVolume.first() == TRUE }
         _nowPlaying.value = player.currentMediaItem
-        if (runBlocking { dataStoreManager.saveStateOfPlayback.first() } == TRUE) {
-            Logger.d(TAG, "SaveStateOfPlayback TRUE")
-            val shuffleKey = runBlocking { dataStoreManager.shuffleKey.first() }
-            val repeatKey = runBlocking { dataStoreManager.repeatKey.first() }
-            Logger.d(TAG, "Shuffle: $shuffleKey")
-            Logger.d(TAG, "Repeat: $repeatKey")
-            val restoredShuffle = shuffleKey == TRUE
-            val restoredRepeatMode =
-                when (repeatKey) {
-                    DataStoreManager.REPEAT_ONE -> PlayerConstants.REPEAT_MODE_ONE
-                    DataStoreManager.REPEAT_ALL -> PlayerConstants.REPEAT_MODE_ALL
-                    else -> PlayerConstants.REPEAT_MODE_OFF
+        coroutineScope.launch {
+            dataStoreManager.normalizeVolume
+                .map { it == TRUE }
+                .distinctUntilChanged()
+                .collect { on ->
+                    normalizeVolume = on
+                    player.levelVolume = on
+                    mayBeNormalizeVolume()
                 }
-            player.shuffleModeEnabled = restoredShuffle
-            player.repeatMode = restoredRepeatMode
-            // Ensure controlState is in sync after restore, regardless of listener callbacks
-            _controlState.value =
-                _controlState.value.copy(
-                    isShuffle = restoredShuffle,
-                    repeatState =
-                        when (restoredRepeatMode) {
-                            PlayerConstants.REPEAT_MODE_ONE -> RepeatState.One
-                            PlayerConstants.REPEAT_MODE_ALL -> RepeatState.All
-                            else -> RepeatState.None
-                        },
-                )
         }
-        mayBeRestoreQueue()
+        // Read in a coroutine: these are disk reads, and this constructor runs on the main thread.
+        // Shuffle and repeat come before the queue, so the queue is loaded in the mode it was left in.
+        coroutineScope.launch {
+            if (dataStoreManager.saveStateOfPlayback.first() == TRUE) {
+                Logger.d(TAG, "SaveStateOfPlayback TRUE")
+                val shuffleKey = dataStoreManager.shuffleKey.first()
+                val repeatKey = dataStoreManager.repeatKey.first()
+                Logger.d(TAG, "Shuffle: $shuffleKey")
+                Logger.d(TAG, "Repeat: $repeatKey")
+                val restoredShuffle = shuffleKey == TRUE
+                val restoredRepeatMode =
+                    when (repeatKey) {
+                        DataStoreManager.REPEAT_ONE -> PlayerConstants.REPEAT_MODE_ONE
+                        DataStoreManager.REPEAT_ALL -> PlayerConstants.REPEAT_MODE_ALL
+                        else -> PlayerConstants.REPEAT_MODE_OFF
+                    }
+                player.shuffleModeEnabled = restoredShuffle
+                player.repeatMode = restoredRepeatMode
+                // Ensure controlState is in sync after restore, regardless of listener callbacks
+                _controlState.value =
+                    _controlState.value.copy(
+                        isShuffle = restoredShuffle,
+                        repeatState =
+                            when (restoredRepeatMode) {
+                                PlayerConstants.REPEAT_MODE_ONE -> RepeatState.One
+                                PlayerConstants.REPEAT_MODE_ALL -> RepeatState.All
+                                else -> RepeatState.None
+                            },
+                    )
+            }
+            mayBeRestoreQueue()
+        }
         coroutineScope.launch {
             val controlStateJob =
                 launch {
@@ -689,7 +706,6 @@ internal class MediaServiceHandlerImpl(
                         songRepository.updateSongInLibrary(now(), songEntity.videoId).singleOrNull().let {
                             Logger.d(TAG, "getDataOfNowPlayingState: $it")
                         }
-                        songRepository.updateListenCount(songEntity.videoId)
                         _nowPlayingState.update {
                             it.copy(
                                 songEntity =
@@ -934,7 +950,12 @@ internal class MediaServiceHandlerImpl(
     private var advanceRequestedAt = 0L
     private var queueAheadJob: Job? = null
 
-    private fun endlessQueueOn(): Boolean = runBlocking { dataStoreManager.endlessQueue.first() } == TRUE
+    private val endlessQueueSetting =
+        dataStoreManager.endlessQueue
+            .map { it == TRUE }
+            .stateIn(backgroundScope, SharingStarted.Eagerly, true)
+
+    private fun endlessQueueOn(): Boolean = endlessQueueSetting.value
 
     /** Whether the queue can be carried on past its last song (a podcast episode has no radio). */
     private fun canContinueQueue(): Boolean {
@@ -1050,6 +1071,20 @@ internal class MediaServiceHandlerImpl(
             }
     }
 
+    // How much of the song playing now was heard, for the listen count: a skipped song is not a play.
+    private var heardMs = 0L
+    private var listenCounted = false
+
+    private fun countListen(elapsedMs: Long) {
+        if (listenCounted) return
+        heardMs += elapsedMs
+        val half = player.duration.takeIf { it > 0L }?.div(2) ?: LISTEN_COUNT_MS
+        if (heardMs < minOf(LISTEN_COUNT_MS, half)) return
+        val videoId = nowPlayingState.value.songEntity?.videoId ?: return
+        listenCounted = true
+        coroutineScope.launch { songRepository.updateListenCount(videoId) }
+    }
+
     // Region: Override functions
     override fun startProgressUpdate() {
         // Cancel any previous loop first: onIsPlayingChanged(true) can fire repeatedly
@@ -1069,9 +1104,13 @@ internal class MediaServiceHandlerImpl(
                 val tickIntervalMs = 50L
                 var sinceLastPositionSaveMs = 0L
                 while (true) {
-                    delay(tickIntervalMs)
+                    // With the app off the screen nobody watches the clock move, only the saved
+                    // position, SponsorBlock and the listen count need it.
+                    val intervalMs = if (AppOnScreen.onScreen.value) tickIntervalMs else OFF_SCREEN_TICK_MS
+                    delay(intervalMs)
                     _simpleMediaState.value = SimpleMediaState.Progress(player.currentPosition)
-                    sinceLastPositionSaveMs += tickIntervalMs
+                    countListen(intervalMs)
+                    sinceLastPositionSaveMs += intervalMs
                     if (sinceLastPositionSaveMs >= positionPersistIntervalMs) {
                         sinceLastPositionSaveMs = 0
                         mayBeSaveRecentPosition()
@@ -1134,13 +1173,9 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.PlayPause -> {
-                if (player.isPlaying) {
-                    player.pause()
-                    stopProgressUpdate()
-                } else {
-                    player.play()
-                    startProgressUpdate()
-                }
+                // A song still loading is already on its way to playing, so the button takes that back.
+                // The position loop follows onIsPlayingChanged, so it never runs without sound.
+                if (player.isPlaying || (isLoadingNow && player.playWhenReady)) player.pause() else player.play()
             }
 
             PlayerEvent.Next -> {
@@ -1505,6 +1540,31 @@ internal class MediaServiceHandlerImpl(
         }
     }
 
+    // Next pages of the playlist that failed one after another; see [MAX_FAILED_PAGES].
+    private var failedPages = 0
+
+    /**
+     * Runs one [loadMore]. However it ends, the queue is not left marked as loading: that mark blocks
+     * every later request, so one failure used to be the end of the queue. The mark is left alone when
+     * another queue has taken over, since it is that queue's then.
+     */
+    private fun launchLoadMore(block: suspend CoroutineScope.() -> Unit) {
+        val playlistId = _queueData.value.data.playlistId
+        coroutineScope.launch {
+            try {
+                block()
+            } finally {
+                _queueData.update {
+                    if (it.queueState == QueueData.StateSource.STATE_INITIALIZING && it.data.playlistId == playlistId) {
+                        it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED)
+                    } else {
+                        it
+                    }
+                }
+            }
+        }
+    }
+
     override fun loadMore() {
         // Fork: the rest of this queue is on its way (GrowingQueue); a radio must not get in between.
         if (com.maxrave.domain.recommendation.GrowingQueue.isGrowing(_queueData.value.data.playlistId)) return
@@ -1520,7 +1580,7 @@ internal class MediaServiceHandlerImpl(
         Logger.w("Check loadMore", continuation.toString())
         if (continuation != null && playlistId != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
-                coroutineScope.launch {
+                launchLoadMore {
                     _queueData.update {
                         it.copy(
                             queueState = QueueData.StateSource.STATE_INITIALIZING,
@@ -1530,14 +1590,14 @@ internal class MediaServiceHandlerImpl(
                         try {
                             playlistId.replace(LOCAL_PLAYLIST_ID, "").toLong()
                         } catch (e: NumberFormatException) {
-                            return@launch
+                            return@launchLoadMore
                         }
                     Logger.w("Check loadMore", longId.toString())
                     if (continuation.startsWith("SHUFFLE")) {
                         val regex = Regex("(?<=SHUFFLE)\\d+(?=_)")
-                        var offset = regex.find(continuation)?.value?.toInt() ?: return@launch
+                        var offset = regex.find(continuation)?.value?.toInt() ?: return@launchLoadMore
                         val posString = continuation.removePrefix("SHUFFLE${offset}_")
-                        val rowIds = fromStringToListInt(posString) ?: return@launch
+                        val rowIds = fromStringToListInt(posString) ?: return@launchLoadMore
                         val theLastLoad = 50 * (offset + 1) >= rowIds.size
                         localPlaylistRepository
                             .getPlaylistPairSongByRowIds(
@@ -1597,10 +1657,10 @@ internal class MediaServiceHandlerImpl(
                                             }
                                         val timestamp = timestampString.toLong()
                                         converters.fromTimestamp(timestamp)
-                                            ?: return@launch
+                                            ?: return@launchLoadMore
                                     } catch (e: Exception) {
                                         Logger.e(TAG, "loadMore: Failed to parse timestamp", e)
-                                        return@launch
+                                        return@launchLoadMore
                                     }
                                 localPlaylistRepository
                                     .getPlaylistPairSongByTime(
@@ -1696,7 +1756,7 @@ internal class MediaServiceHandlerImpl(
                     }
                 }
             } else {
-                coroutineScope.launch {
+                launchLoadMore {
                     _queueData.update {
                         it.copy(
                             queueState = QueueData.StateSource.STATE_INITIALIZING,
@@ -1709,6 +1769,7 @@ internal class MediaServiceHandlerImpl(
                         .let { response ->
                             val list = response?.first
                             if (list != null) {
+                                failedPages = 0
                                 Logger.d(TAG, "Check loadMore response: ${list.size} tracks")
                                 loadMoreCatalog(list)
                                 _queueData.update {
@@ -1719,7 +1780,8 @@ internal class MediaServiceHandlerImpl(
                                             ),
                                     )
                                 }
-                            } else {
+                            } else if (response?.second == null && response != null || ++failedPages >= MAX_FAILED_PAGES) {
+                                failedPages = 0
                                 _queueData.update {
                                     it.copy(
                                         data =
@@ -1728,11 +1790,11 @@ internal class MediaServiceHandlerImpl(
                                             ),
                                     )
                                 }
-                                if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
+                                if (dataStoreManager.endlessQueue.first() == TRUE) {
                                     Logger.w(TAG, "loadMore: Endless Queue")
                                     val lastTrack =
                                         queueData.value.data.listTracks
-                                            .lastOrNull() ?: return@launch
+                                            .lastOrNull() ?: return@launchLoadMore
                                     val radioId = "RDAMVM${lastTrack.videoId}"
                                     if (radioId == queueData.value.data.playlistId) {
                                         // Fork: this radio has run out. That used to end the queue
@@ -1741,7 +1803,7 @@ internal class MediaServiceHandlerImpl(
                                         Logger.w(TAG, "loadMore: radio of ${lastTrack.videoId} ran out, starting another")
                                         _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
                                         getRelated(lastTrack.videoId)
-                                        return@launch
+                                        return@launchLoadMore
                                     }
                                     _queueData.update {
                                         it.copy(
@@ -1763,7 +1825,7 @@ internal class MediaServiceHandlerImpl(
                         }
                 }
             }
-        } else if (playlistId == REPLAY_MIX_PLAYLIST_ID || runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
+        } else if (playlistId == REPLAY_MIX_PLAYLIST_ID || endlessQueueOn()) {
             // Replay Mix is a radio: once its list runs out it goes on with the radio of its last
             // track, whether or not Endless queue is on.
             val lastTrack =
@@ -1796,6 +1858,18 @@ internal class MediaServiceHandlerImpl(
         /** How many songs of the queue are tried as radio seeds before giving up. */
         const val RELATED_SEEDS = 4
         const val QUEUE_LOAD_WAIT_MS = 30_000L
+
+        /** Heard this long, or half the song if that is shorter, a song counts as played. */
+        const val LISTEN_COUNT_MS = 30_000L
+
+        /** Songs in a row that may fail to play before the queue stops trying. */
+        const val MAX_FAILED_SONGS = 3
+
+        /** The position tick while the app is not on screen. */
+        const val OFF_SCREEN_TICK_MS = 500L
+
+        /** Times in a row the next page of a playlist may fail before the queue goes on without it. */
+        const val MAX_FAILED_PAGES = 3
 
         /** A move to the next song waits this long for it; after that a late song is only queued. */
         const val ADVANCE_WAIT_MS = 120_000L
@@ -1877,6 +1951,8 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun setQueueData(queueData: QueueData.Data) {
+        queuedByUser.clear()
+        failedPages = 0
         _queueData.update {
             it.copy(
                 data = queueData,
@@ -2342,7 +2418,48 @@ internal class MediaServiceHandlerImpl(
         _currentSongIndex.value = index
     }
 
+    /** Songs the listener put in the queue that have not played yet, in no particular order. */
+    private val queuedByUser = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
     override suspend fun playNext(track: Track) {
+        insertAfterCurrent(track, 0)
+        queuedByUser.add(track.videoId)
+    }
+
+    /**
+     * Puts [tracks] after the song playing now and after everything queued earlier, ahead of the rest
+     * of the playlist or radio, which goes on when they have played.
+     */
+    override suspend fun addToQueue(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        if (queueData.value.data.listTracks.isEmpty()) {
+            loadMoreCatalog(ArrayList(tracks))
+            return
+        }
+        tracks.forEach { track ->
+            val next = currentOrderIndex() + 1
+            val waiting =
+                queueData.value.data.listTracks
+                    .drop(next)
+                    .takeWhile { it.videoId in queuedByUser }
+                    .size
+            if (player.shuffleModeEnabled) {
+                // The place in a shuffled queue is a place in the shuffled order, so it goes in as the
+                // next song and is moved behind the ones already waiting.
+                insertAfterCurrent(track, 0)
+                if (waiting > 0) moveQueueItem(next, next + waiting)
+            } else {
+                insertAfterCurrent(track, waiting)
+            }
+            queuedByUser.add(track.videoId)
+        }
+    }
+
+    /** Inserts [track] after the song playing now, [behind] songs further down. */
+    private suspend fun insertAfterCurrent(
+        track: Track,
+        behind: Int,
+    ) {
         _queueData.update {
             it.copy(
                 queueState = QueueData.StateSource.STATE_INITIALIZING,
@@ -2370,7 +2487,7 @@ internal class MediaServiceHandlerImpl(
                             .contains("maxresdefault") &&
                         !thumbUrl.contains("sddefault")
                 )
-        if ((player.currentMediaItemIndex + 1 in 0..queueData.value.data.listTracks.size)) {
+        if ((player.currentMediaItemIndex + 1 + behind in 0..queueData.value.data.listTracks.size)) {
             if (track.artists.isNullOrEmpty()) {
                 songRepository.getSongInfo(track.videoId).cancellable().lastOrNull().let { songInfo ->
                     if (songInfo != null) {
@@ -2384,7 +2501,7 @@ internal class MediaServiceHandlerImpl(
                                         ),
                                     ),
                             )
-                        inserted = (player.currentMediaItemIndex + 1) to withArtist
+                        inserted = (player.currentMediaItemIndex + 1 + behind) to withArtist
                         addMediaItemNotSet(
                             GenericMediaItem(
                                 mediaId = track.videoId,
@@ -2399,7 +2516,7 @@ internal class MediaServiceHandlerImpl(
                                     ),
                                 customCacheKey = track.videoId,
                             ),
-                            player.currentMediaItemIndex + 1,
+                            player.currentMediaItemIndex + 1 + behind,
                         )
                     } else {
                         val mediaItem =
@@ -2416,9 +2533,9 @@ internal class MediaServiceHandlerImpl(
                                     ),
                                 customCacheKey = track.videoId,
                             )
-                        addMediaItemNotSet(mediaItem, player.currentMediaItemIndex + 1)
+                        addMediaItemNotSet(mediaItem, player.currentMediaItemIndex + 1 + behind)
                         val withArtist = track.copy(artists = listOf(Artist("", "Various Artists")))
-                        inserted = (player.currentMediaItemIndex + 1) to withArtist
+                        inserted = (player.currentMediaItemIndex + 1 + behind) to withArtist
                     }
                 }
             } else {
@@ -2436,9 +2553,9 @@ internal class MediaServiceHandlerImpl(
                             ),
                         customCacheKey = track.videoId,
                     ),
-                    player.currentMediaItemIndex + 1,
+                    player.currentMediaItemIndex + 1 + behind,
                 )
-                inserted = (player.currentMediaItemIndex + 1) to track
+                inserted = (player.currentMediaItemIndex + 1 + behind) to track
             }
             Logger.d(
                 "MusicSource",
@@ -2482,10 +2599,10 @@ internal class MediaServiceHandlerImpl(
             Logger.d(TAG, "Inserted song: ${track.title}")
         }
         clearMediaItems()
+        addMediaItem(track.toGenericMediaItem(), playWhenReady = type != RECOVER_TRACK_QUEUE)
         track.durationSeconds?.let {
             songRepository.updateDurationSeconds(it, track.videoId)
         }
-        addMediaItem(track.toGenericMediaItem(), playWhenReady = type != RECOVER_TRACK_QUEUE)
         when (type) {
             SONG_CLICK, VIDEO_CLICK, SHARE -> {
                 getRelated(track.videoId)
@@ -2540,6 +2657,7 @@ internal class MediaServiceHandlerImpl(
                         player.contentPosition,
                     )
                     dataStoreManager.setPlaylistFromSaved(queueData.value.data.playlistName ?: "")
+                    dataStoreManager.setSavedQueueSource(SavedQueueSource.of(queueData.value.data).encode())
                     Logger.d(
                         "Check saved",
                         player.currentMediaItem
@@ -2575,9 +2693,6 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun mayBeNormalizeVolume() {
-        runBlocking {
-            normalizeVolume = dataStoreManager.normalizeVolume.first() == TRUE
-        }
         if (!normalizeVolume) {
             loudnessEnhancer?.enabled = false
             loudnessEnhancer?.release()
@@ -2632,7 +2747,7 @@ internal class MediaServiceHandlerImpl(
                                     }
                                 Logger.d(TAG, "Loudness: ${format.loudnessDb} db, $loudnessMb")
                                 try {
-                                    loudnessEnhancer?.setTargetGain(0f.toMb() - loudnessMb)
+                                    loudnessEnhancer?.setTargetGain((0 - loudnessMb).coerceAtLeast(0))
                                     loudnessEnhancer?.enabled = true
                                     Logger.w(
                                         TAG,
@@ -2643,7 +2758,7 @@ internal class MediaServiceHandlerImpl(
                                     e.printStackTrace()
                                 }
                                 try {
-                                    secondLoudnessEnhancer?.setTargetGain(0f.toMb() - loudnessMb)
+                                    secondLoudnessEnhancer?.setTargetGain((0 - loudnessMb).coerceAtLeast(0))
                                     secondLoudnessEnhancer?.enabled = true
                                     Logger.w(
                                         TAG,
@@ -2660,13 +2775,17 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun mayBeSavePlaybackState() {
-        if (runBlocking { dataStoreManager.saveStateOfPlayback.first() } == TRUE) {
-            runBlocking {
-                dataStoreManager.recoverShuffleAndRepeatKey(
-                    player.shuffleModeEnabled,
-                    player.repeatMode,
-                )
-            }
+        val shuffle = player.shuffleModeEnabled
+        val repeat = player.repeatMode
+        coroutineScope.launch { savePlaybackState(shuffle, repeat) }
+    }
+
+    private suspend fun savePlaybackState(
+        shuffle: Boolean,
+        repeat: Int,
+    ) {
+        if (dataStoreManager.saveStateOfPlayback.first() == TRUE) {
+            dataStoreManager.recoverShuffleAndRepeatKey(shuffle, repeat)
         }
     }
 
@@ -2768,14 +2887,15 @@ internal class MediaServiceHandlerImpl(
                 } else {
                     savedTracks.toCollection(arrayListOf())
                 }
+            val source = SavedQueueSource.decode(dataStoreManager.savedQueueSource.first())
             setQueueData(
                 QueueData.Data(
                     listTracks = listTracks,
                     firstPlayedTrack = currentPlayingTrack,
-                    playlistId = LOCAL_PLAYLIST_ID_SAVED_QUEUE,
+                    playlistId = source?.playlistId ?: LOCAL_PLAYLIST_ID_SAVED_QUEUE,
                     playlistName = dataStoreManager.playlistFromSaved.first(),
-                    playlistType = PlaylistType.PLAYLIST,
-                    continuation = null,
+                    playlistType = source?.playlistType ?: PlaylistType.PLAYLIST,
+                    continuation = source?.continuation,
                 ),
             )
             // Playing is the whole difference: the track starts loading (and so reaches
@@ -2829,7 +2949,8 @@ internal class MediaServiceHandlerImpl(
             discordRPC = null
             // Save state first
             mayBeSaveRecentSong(true)
-            mayBeSavePlaybackState()
+            // Waited for: the scope is cancelled below, and the process may go with it.
+            runBlocking { savePlaybackState(player.shuffleModeEnabled, player.repeatMode) }
 
             // Stop and release player
             player.removeListener(this)
@@ -2934,6 +3055,7 @@ internal class MediaServiceHandlerImpl(
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
+            failedInARow = 0
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
@@ -2994,6 +3116,9 @@ internal class MediaServiceHandlerImpl(
         }
         // Fork: a song changed, so a pending "move on when more arrives" is done or overtaken.
         advanceWhenMore = false
+        heardMs = 0L
+        listenCounted = false
+        mediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)?.let { queuedByUser.remove(it) }
         keepQueueAhead()
         updateNextPreviousTrackAvailability()
         updateNotification()
@@ -3063,28 +3188,31 @@ internal class MediaServiceHandlerImpl(
         Logger.d(TAG, "onTracksChanged: ${tracks.groups.size}")
     }
 
-    override fun onPlayerError(error: PlayerError) {
-        when (error.errorCode) {
-            PlayerConstants.ERROR_CODE_TIMEOUT -> {
-                Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-                if (isAppInForeground()) {
-                    showToast(ToastType.PlayerError(error.errorCodeName))
-                } else {
-                    Logger.w("Player Error", "App is not in foreground, skipping toast")
-                }
-                player.pause()
-            }
+    // Songs that failed one after another, with none played in between.
+    private var failedInARow = 0
 
-            else -> {
-                Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-                pushPlayerError(error)
-                if (isAppInForeground()) {
-                    showToast(ToastType.PlayerError(error.errorCodeName))
-                } else {
-                    Logger.w("Player Error", "App is not in foreground, skipping toast")
-                }
-                player.pause()
-            }
+    /**
+     * A song that cannot be played is skipped, and the listener is told which one. After
+     * [MAX_FAILED_SONGS] in a row the fault is not the song, so playback stops. A shared room never
+     * skips by itself: that would move everyone in it. A lost network does not get here, the player
+     * waits for it and loads the song again.
+     */
+    override fun onPlayerError(error: PlayerError) {
+        Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
+        if (error.errorCode != PlayerConstants.ERROR_CODE_TIMEOUT) pushPlayerError(error)
+        failedInARow += 1
+        val title = player.currentMediaItem?.metadata?.title
+        val skip =
+            failedInARow < MAX_FAILED_SONGS && player.playWhenReady && player.hasNextMediaItem() &&
+                !player.crossfadeSuppressed && !_castState.value.isRemote
+        if (skip) {
+            Logger.w("Player Error", "Skipping a song that cannot be played ($failedInARow in a row)")
+            showToast(ToastType.SongSkipped(title.orEmpty()))
+            player.seekToNext()
+        } else {
+            failedInARow = 0
+            showToast(ToastType.PlayerError(title.orEmpty()))
+            player.pause()
         }
     }
 
@@ -3140,6 +3268,7 @@ internal class MediaServiceHandlerImpl(
      * leaving a spinner over playback that was already running.
      */
     override fun onIsLoadingChanged(isLoading: Boolean) {
+        isLoadingNow = isLoading
         if (isLoading) {
             startBufferedUpdate()
             // Already holding more than the playhead needs: the stall is nominal, so do not put a

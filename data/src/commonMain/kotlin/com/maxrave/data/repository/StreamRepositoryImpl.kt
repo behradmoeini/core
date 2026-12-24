@@ -44,7 +44,7 @@ internal class StreamRepositoryImpl(
             localDataSource.insertNewFormat(newFormat)
         }
 
-    override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> = flow { emit(localDataSource.getNewFormat(videoId)) }.flowOn(Dispatchers.Main)
+    override fun getNewFormat(videoId: String): Flow<NewFormatEntity?> = flow { emit(localDataSource.getNewFormat(videoId)) }.flowOn(Dispatchers.IO)
 
     override suspend fun getFormatFlow(videoId: String) = localDataSource.getNewFormatAsFlow(videoId)
 
@@ -137,7 +137,7 @@ internal class StreamRepositoryImpl(
                     LiveStreamRegistry.recordLiveStatus(videoId, isLive)
                     // The song row follows, so the LIVE badge and the download gate know too —
                     // including when a broadcast has ended and its recording downloads normally.
-                    localDataSource.updateSongLiveStatus(videoId, isLive)
+                    afterStart.launch { localDataSource.updateSongLiveStatus(videoId, isLive) }
                     if (isLive && isDownloading) {
                         // Nothing to save: handing an endless HLS playlist to a downloader stores
                         // the playlist text as if it were the song. Emitting nothing fails the
@@ -257,7 +257,7 @@ internal class StreamRepositoryImpl(
                                 }
                         }
                     }
-                    insertNewFormat(
+                    val row =
                         NewFormatEntity(
                             videoId = if (VIDEO_QUALITY.itags.contains(format?.itag)) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId,
                             itag = format?.itag ?: itag,
@@ -304,8 +304,9 @@ internal class StreamRepositoryImpl(
                             bpm = tidalBpm,
                             musicKey = tidalMusicKey,
                             keyScale = tidalKeyScale,
-                        ),
-                    )
+                        )
+                    // A download in another quality leaves the row alone: the song may be playing from it.
+                    if (!isDownloading || stored == null || stored.itag == row.itag) insertNewFormat(row)
                     if (data.first != null) {
                         emit(
                             if (muxed) {

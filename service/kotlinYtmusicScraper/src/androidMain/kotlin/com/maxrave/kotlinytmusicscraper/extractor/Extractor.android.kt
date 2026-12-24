@@ -27,12 +27,20 @@ private const val REMOTE_TIER = "pipepipe.dev"
  * tier that fails twice in a row is rested: 5 minutes, doubling with every further failure up to
  * an hour. When the rest ends it gets one try; a success clears its record. So a tier that is
  * broken for a day costs one slow start an hour instead of every start.
+ *
+ * A failed request does not count: no network is not the tier's fault, and resting a good tier for it
+ * made every song slow for minutes after the network came back.
+ *
+ * A tier whose URL has just passed the check is trusted for [TRUST_MS], which saves each song that
+ * round trip. A song asked for again in that time is checked: the player rejected its first URL.
  */
 private class TierHealth(
     private val name: String,
 ) {
     private var failuresInARow = 0
     private var restUntilMs = 0L
+    private var trustedUntilMs = 0L
+    private val taken = HashSet<String>()
 
     @Synchronized
     fun usable(): Boolean = System.currentTimeMillis() >= restUntilMs
@@ -52,12 +60,27 @@ private class TierHealth(
         }
     }
 
+    @Synchronized
+    fun needsCheck(videoId: String): Boolean = !taken.add(videoId) || System.currentTimeMillis() >= trustedUntilMs
+
+    @Synchronized
+    fun checked(good: Boolean) {
+        taken.clear()
+        trustedUntilMs = if (good) System.currentTimeMillis() + TRUST_MS else 0L
+    }
+
     private companion object {
+        const val TRUST_MS = 10 * 60_000L
         const val FAILURES_BEFORE_REST = 2
         const val FIRST_REST_MS = 5 * 60_000L
         const val MAX_REST_MS = 60 * 60_000L
     }
 }
+
+private fun Throwable.isNetworkFailure(): Boolean =
+    generateSequence(this) { it.cause.takeIf { cause -> cause !== it } }
+        .take(5)
+        .any { it is java.net.UnknownHostException || it is java.net.ConnectException || it is java.net.SocketException || it is java.io.InterruptedIOException }
 
 actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
@@ -93,9 +116,7 @@ actual class Extractor {
         val localRested = !localHealth.usable()
         if (!localRested) {
             YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
-            val streams = pipePipeStreams(videoId, LOCAL_TIER)
-            localHealth.report(streams != null)
-            streams?.let { return it }
+            pipePipeStreams(videoId, LOCAL_TIER)?.let { return it }
         }
 
         // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
@@ -109,9 +130,7 @@ actual class Extractor {
         val remoteRested = !remoteHealth.usable()
         if (!remoteRested) {
             YoutubeApiDecoder.setLocalDecoder(null)
-            val streams = pipePipeStreams(videoId, REMOTE_TIER)
-            remoteHealth.report(streams != null)
-            streams?.let { return it }
+            pipePipeStreams(videoId, REMOTE_TIER)?.let { return it }
         }
 
         // Tier 3 — a different extractor entirely.
@@ -120,17 +139,11 @@ actual class Extractor {
         // BravePipe had nothing: a rested tier is still better than no stream at all.
         if (localRested) {
             YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
-            pipePipeStreams(videoId, LOCAL_TIER)?.let {
-                localHealth.report(true)
-                return it
-            }
+            pipePipeStreams(videoId, LOCAL_TIER)?.let { return it }
         }
         if (remoteRested) {
             YoutubeApiDecoder.setLocalDecoder(null)
-            pipePipeStreams(videoId, REMOTE_TIER)?.let {
-                remoteHealth.report(true)
-                return it
-            }
+            pipePipeStreams(videoId, REMOTE_TIER)?.let { return it }
         }
         return brave
     }
@@ -182,6 +195,7 @@ actual class Extractor {
         videoId: String,
         tier: String,
     ): List<Pair<Int, String>>? {
+        val health = if (tier == LOCAL_TIER) localHealth else remoteHealth
         try {
             val streamInfo =
                 StreamInfo.getInfo(ServiceList.YouTube, "https://music.youtube.com/watch?v=$videoId")
@@ -192,22 +206,30 @@ actual class Extractor {
                 }
             if (!pipeResult.hasRequiredItags()) {
                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
+                health.report(false)
                 return null
             }
-            if (!pipeResult.headCheckRandomStream()) {
-                Logger.d(TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
-                // A rejected URL is the one symptom of a stale player table: the signature is
-                // well-formed and still wrong, so nothing threw on the way here. Only the on-device
-                // table can go stale, so only that tier is worth invalidating.
-                if (tier == LOCAL_TIER) faradayDecoder.invalidate()
-                return null
+            if (health.needsCheck(videoId)) {
+                val good = pipeResult.headCheckRandomStream()
+                health.checked(good)
+                if (!good) {
+                    Logger.d(TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
+                    // A rejected URL is the one symptom of a stale player table: the signature is
+                    // well-formed and still wrong, so nothing threw on the way here. Only the on-device
+                    // table can go stale, so only that tier is worth invalidating.
+                    if (tier == LOCAL_TIER) faradayDecoder.invalidate()
+                    health.report(false)
+                    return null
+                }
             }
+            health.report(true)
             val label = if (tier == LOCAL_TIER) faradayDecoder.lastOutcomeLabel else REMOTE_TIER
             ExtractSource.record(videoId, "PipePipe · $label")
             Logger.d(TAG, "extract source=PipePipe[$tier] itags=${pipeResult.map { it.first }} for $videoId")
             return pipeResult
         } catch (e: Throwable) {
             Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
+            if (!e.isNetworkFailure()) health.report(false)
             return null
         }
     }

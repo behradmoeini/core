@@ -25,9 +25,11 @@ private val streamHealthCheckClient: OkHttpClient by lazy {
 }
 
 /**
- * Pick one random URL whose itag belongs to [ITAG.AUDIO] or [ITAG.VIDEO] and HEAD it. Returns true
- * only when the response code is in the 200..299 range. We only health-check those URLs because
+ * Pick one random URL whose itag belongs to [ITAG.AUDIO] or [ITAG.VIDEO] and HEAD it. Returns false
+ * when the response code is outside the 200..299 range. We only health-check those URLs because
  * they are the ones the player will actually use; lower-quality extras can stay unverified.
+ *
+ * A request that got no answer says nothing about the URL, so it counts as good.
  */
 internal fun List<Pair<Int, String>>.headCheckRandomStream(): Boolean {
     val required = ITAG.AUDIO + ITAG.VIDEO
@@ -42,7 +44,7 @@ internal fun List<Pair<Int, String>>.headCheckRandomStream(): Boolean {
         streamHealthCheckClient.newCall(request).execute().use { response ->
             response.code in 200..299
         }
-    }.getOrDefault(false)
+    }.getOrDefault(true)
 }
 
 class BraveNewPipeDownloaderImpl(

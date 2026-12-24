@@ -33,6 +33,7 @@ import com.maxrave.kotlinytmusicscraper.utils.sha1
 import com.maxrave.ktorext.encoding.brotli
 import com.maxrave.ktorext.getEngine
 import com.maxrave.logger.Logger
+import kotlinx.coroutines.CancellationException
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.ProxyConfig
 import io.ktor.client.plugins.ClientRequestException
@@ -1363,14 +1364,16 @@ class Ytmusic {
         onComplete(isSuccess, lastException)
     }
 
-    suspend fun is403Url(url: String): Boolean {
-        return try {
-            return httpClient.head(url).status.value in 400..499
+    /** Whether the host refuses [url]. A slow or missing network says nothing about it, so that is a no. */
+    suspend fun is403Url(url: String): Boolean =
+        try {
+            httpClient.head(url).status.value in 400..499
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            e.printStackTrace()
-            true
+            Logger.w("YouTube", "Could not check a stream address: ${e::class.simpleName}")
+            false
         }
-    }
 
     suspend fun getTidalOAuthToken() =
         httpClient.submitForm(

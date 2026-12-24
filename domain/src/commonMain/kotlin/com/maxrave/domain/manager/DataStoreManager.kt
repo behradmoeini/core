@@ -119,6 +119,11 @@ interface DataStoreManager {
 
     suspend fun setPlaylistFromSaved(playlist: String)
 
+    /** The saved queue's playlist, as [com.maxrave.domain.mediaservice.handler.SavedQueueSource] writes it. */
+    val savedQueueSource: Flow<String>
+
+    suspend fun setSavedQueueSource(source: String)
+
     val sendBackToGoogle: Flow<String>
 
     suspend fun setSendBackToGoogle(send: Boolean)
@@ -479,6 +484,11 @@ interface DataStoreManager {
     val autoDownloadLikedSongs: Flow<String>
 
     suspend fun setAutoDownloadLikedSongs(enabled: Boolean)
+
+    /** Whether downloads wait for a network without a data limit (Android only). Off by default. */
+    val downloadOnWifiOnly: Flow<String>
+
+    suspend fun setDownloadOnWifiOnly(enabled: Boolean)
 
     /**
      * Smart downloads (Android only) keep the songs played most, scored from local tracking,

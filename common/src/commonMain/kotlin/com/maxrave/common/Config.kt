@@ -163,6 +163,12 @@ object SUPPORTED_LOCATION {
         )
 }
 
+/** The region YouTube Music is asked for until one is chosen: the device's own, or the US where it has no service. */
+fun defaultContentCountry(deviceCountry: String?): String {
+    val country = deviceCountry?.uppercase()
+    return if (country != null && country in SUPPORTED_LOCATION.items) country else "US"
+}
+
 object SUPPORTED_LANGUAGE {
     val items: Array<CharSequence> =
         arrayOf(

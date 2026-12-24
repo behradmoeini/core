@@ -10,6 +10,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.maxrave.common.SELECTED_LANGUAGE
 import com.maxrave.common.SUPPORTED_LANGUAGE
 import com.maxrave.common.SponsorBlockType
+import com.maxrave.common.defaultContentCountry
+import com.maxrave.data.io.deviceCountry
 import com.maxrave.domain.data.model.discord.DiscordSession
 import com.maxrave.domain.data.model.network.ProxyConfiguration
 import com.maxrave.domain.data.player.ReverbPreset
@@ -84,7 +86,7 @@ internal class DataStoreManagerImpl(
 
     override val location: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[LOCATION] ?: "VN"
+            preferences[LOCATION] ?: defaultContentCountry(deviceCountry())
         }
 
     override suspend fun setLocation(location: String) {
@@ -140,7 +142,7 @@ internal class DataStoreManagerImpl(
 
     override val quality: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[QUALITY] ?: COMMON_QUALITY.items[0].toString()
+            preferences[QUALITY] ?: COMMON_QUALITY.items[1].toString()
         }
 
     override suspend fun setQuality(quality: String) {
@@ -153,7 +155,7 @@ internal class DataStoreManagerImpl(
 
     override val downloadQuality: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[DOWNLOAD_QUALITY] ?: COMMON_QUALITY.items[0].toString()
+            preferences[DOWNLOAD_QUALITY] ?: COMMON_QUALITY.items[1].toString()
         }
 
     override suspend fun setDownloadQuality(quality: String) {
@@ -253,7 +255,7 @@ internal class DataStoreManagerImpl(
 
     override val normalizeVolume: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[NORMALIZE_VOLUME] ?: FALSE
+            preferences[NORMALIZE_VOLUME] ?: TRUE
         }
 
     override suspend fun setNormalizeVolume(normalize: Boolean) {
@@ -291,7 +293,7 @@ internal class DataStoreManagerImpl(
 
     override val saveStateOfPlayback: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[SAVE_STATE_OF_PLAYBACK] ?: FALSE
+            preferences[SAVE_STATE_OF_PLAYBACK] ?: TRUE
         }
 
     override suspend fun setSaveStateOfPlayback(save: Boolean) {
@@ -393,6 +395,19 @@ internal class DataStoreManagerImpl(
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
                 settings[FROM_SAVED_PLAYLIST] = playlist
+            }
+        }
+    }
+
+    override val savedQueueSource =
+        settingsDataStore.data.map { preferences ->
+            preferences[SAVED_QUEUE_SOURCE] ?: ""
+        }
+
+    override suspend fun setSavedQueueSource(source: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[SAVED_QUEUE_SOURCE] = source
             }
         }
     }
@@ -517,7 +532,7 @@ internal class DataStoreManagerImpl(
 
     override val maxSongCacheSize =
         settingsDataStore.data.map { preferences ->
-            preferences[MAX_SONG_CACHE_SIZE] ?: -1
+            preferences[MAX_SONG_CACHE_SIZE] ?: DEFAULT_SONG_CACHE_MB
         }
 
     override suspend fun setMaxSongCacheSize(size: Int) {
@@ -1526,6 +1541,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val downloadOnWifiOnly: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[DOWNLOAD_ON_WIFI_ONLY] ?: FALSE
+        }
+
+    override suspend fun setDownloadOnWifiOnly(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[DOWNLOAD_ON_WIFI_ONLY] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
     // Defaults to FALSE for the same reason as autoDownloadLikedSongs.
     override val smartDownloadsEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
@@ -1805,7 +1833,7 @@ internal class DataStoreManagerImpl(
 
     override val localTrackingEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[LOCAL_TRACKING_ENABLED] ?: FALSE
+            preferences[LOCAL_TRACKING_ENABLED] ?: TRUE
         }
 
     override suspend fun setLocalTrackingEnabled(enabled: Boolean) {
@@ -1906,6 +1934,7 @@ internal class DataStoreManagerImpl(
         val REPEAT_KEY = stringPreferencesKey("repeat_key")
         val SEND_BACK_TO_GOOGLE = stringPreferencesKey("send_back_to_google")
         val FROM_SAVED_PLAYLIST = stringPreferencesKey("from_saved_playlist")
+        val SAVED_QUEUE_SOURCE = stringPreferencesKey("saved_queue_source")
 
         val KILL_SERVICE_ON_EXIT = stringPreferencesKey("kill_service_on_exit")
         val CROSSFADE_ENABLED = stringPreferencesKey("crossfade_enabled")
@@ -1913,6 +1942,7 @@ internal class DataStoreManagerImpl(
         val CROSSFADE_DJ_MODE = stringPreferencesKey("crossfade_dj_mode")
         val CROSSFADE_SKIP_ALBUM = stringPreferencesKey("crossfade_skip_album")
         val AUTO_DOWNLOAD_LIKED_SONGS = stringPreferencesKey("auto_download_liked_songs")
+        val DOWNLOAD_ON_WIFI_ONLY = stringPreferencesKey("download_on_wifi_only")
         val SMART_DOWNLOADS_ENABLED = stringPreferencesKey("smart_downloads_enabled")
         val SMART_DOWNLOADS_COUNT = intPreferencesKey("smart_downloads_count")
         val SMART_DOWNLOADS_LAST_RUN = longPreferencesKey("smart_downloads_last_run")
@@ -1922,6 +1952,9 @@ internal class DataStoreManagerImpl(
 
         val SPONSOR_BLOCK_ENABLED = stringPreferencesKey("sponsor_block_enabled")
         val MAX_SONG_CACHE_SIZE = intPreferencesKey("maxSongCacheSize")
+
+        /** About 500 songs. Without a limit the cache only grew, where Android's "Clear cache" does not reach. */
+        const val DEFAULT_SONG_CACHE_MB = 2000
         val WATCH_VIDEO_INSTEAD_OF_PLAYING_AUDIO =
             stringPreferencesKey("watch_video_instead_of_playing_audio")
         val RADIO_AUDIO_ONLY = stringPreferencesKey("radio_audio_only")

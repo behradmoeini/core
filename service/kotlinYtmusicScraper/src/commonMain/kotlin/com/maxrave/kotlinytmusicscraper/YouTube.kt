@@ -107,8 +107,10 @@ import io.ktor.client.engine.http
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -1456,22 +1458,27 @@ class YouTube {
         }
     }
 
-    suspend fun newPipePlayer(
-        videoId: String,
+    private val extractionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * [tempRes] with the addresses in [streamsList] put into its formats, or null when there are none.
+     *
+     * A song this client is refused (age limit, region, sign-in) comes without formats. The extractor
+     * asks as other clients and often gets it, so the formats are then made from what it found.
+     */
+    private fun withStreams(
         tempRes: PlayerResponse,
-        preferredAudioLanguage: String? = null,
+        streamsList: List<Pair<Int, String>>,
     ): PlayerResponse? {
-        val listUrlSig = mutableListOf<String>()
-        var decodedSigResponse: PlayerResponse?
-        var sigResponse: PlayerResponse?
-        Logger.d(TAG, "YouTube TempRes ${tempRes.playabilityStatus}")
-        if (tempRes.playabilityStatus.status != "OK") {
-            return null
-        } else {
-            sigResponse = tempRes
-        }
-        val streamsList = ytMusic.getNewPipePlayer(videoId).orderByAudioTrack(preferredAudioLanguage)
         if (streamsList.isEmpty()) return null
+        var decodedSigResponse: PlayerResponse?
+        val sigResponse =
+            if (tempRes.playabilityStatus.status == "OK" && tempRes.streamingData != null) {
+                tempRes
+            } else {
+                Logger.i(TAG, "Player request answered ${tempRes.playabilityStatus.status}, using the extractor's streams")
+                tempRes.copy(streamingData = extractedStreamingData(streamsList))
+            }
 
         decodedSigResponse =
             sigResponse.copy(
@@ -1535,28 +1542,10 @@ class YouTube {
                             },
                     ),
             )
-        listUrlSig.addAll(
-            (
-                decodedSigResponse
-                    .streamingData
-                    ?.adaptiveFormats
-                    ?.mapNotNull { it.url }
-                    ?.toMutableList() ?: mutableListOf()
-            ).apply {
-                decodedSigResponse
-                    .streamingData
-                    ?.formats
-                    ?.mapNotNull { it.url }
-                    ?.let { addAll(it) }
-            },
-        )
-        val randomUrl = listUrlSig.randomOrNull() ?: return null
-        if (listUrlSig.isNotEmpty() && !is403Url(randomUrl)) {
-            return decodedSigResponse
-        } else {
-            Logger.d(TAG, "YouTube NewPipe No URL Found")
-            return null
-        }
+        // Not checked here: the player's own request is the check, and a refused address is resolved again.
+        val streams = decodedSigResponse.streamingData
+        val found = (streams?.adaptiveFormats.orEmpty() + streams?.formats.orEmpty()).any { !it.url.isNullOrEmpty() }
+        return if (found) decodedSigResponse else null
     }
 
     fun isManifestUrl(url: String): Boolean = url.contains(".m3u8") || url.contains(".mpd") || url.contains("manifest")
@@ -1639,6 +1628,13 @@ class YouTube {
                         ]
                     }.joinToString("")
 
+            // Asked for beside the player request, not after it: both take seconds, and a song starts when
+            // the slower one is done. In a scope of its own because the extraction blocks, so a live
+            // stream or a failed request must be able to leave it behind.
+            val extracted =
+                extractionScope.async {
+                    runCatching { ytMusic.getNewPipePlayer(videoId) }.getOrDefault(emptyList())
+                }
             var decodedSigResponse: PlayerResponse? = null
             val tempRes =
                 ytMusic
@@ -1724,14 +1720,17 @@ class YouTube {
                 return@runCatching Triple(cpn, tempRes.asLiveStream(liveHlsUrl), MediaType.Video)
             }
 
-            val response = newPipePlayer(videoId, tempRes, preferredAudioLanguage)
+            val response = withStreams(tempRes, extracted.await().orderByAudioTrack(preferredAudioLanguage))
             if (response != null) {
                 decodedSigResponse = response
                 Logger.d(TAG, "YouTube Player found URL")
             } else {
                 Logger.d(TAG, "YouTube Player no URL found")
             }
-            if (decodedSigResponse == null) throw RuntimeException("No URL found")
+            if (decodedSigResponse == null) {
+                val status = tempRes.playabilityStatus
+                throw RuntimeException("No stream address for $videoId: ${status.status} ${status.reason.orEmpty()}")
+            }
             val firstThumb =
                 decodedSigResponse.videoDetails
                     ?.thumbnail

@@ -9,7 +9,6 @@ import com.maxrave.domain.data.player.GenericCommandButton
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
-import com.maxrave.domain.utils.isEndlessQueueId
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -114,6 +113,12 @@ interface MediaPlayerHandler {
         listTrack: ArrayList<Track>,
         isAddToQueue: Boolean = false,
     )
+
+    /**
+     * Queues [tracks] after the song playing now and after everything queued earlier, ahead of the rest of
+     * the playlist or radio. On an empty queue they become the queue and play.
+     */
+    suspend fun addToQueue(tracks: List<Track>)
 
     suspend fun updateCatalog(
         downloaded: Int = 0,
@@ -360,34 +365,6 @@ data class QueueData(
             this.data.playlistType == PlaylistType.ALBUM
 }
 
-/**
- * Why "Add to queue" is unavailable. It appends to the END of the queue, and two kinds of queue never
- * reach one: a radio or mix, which YouTube keeps extending, and any queue while Endless queue is on,
- * which the app keeps extending. Only Play next has somewhere to put a song there.
- */
-enum class AddToQueueBlock {
-    RADIO,
-    ENDLESS_QUEUE,
-}
-
-/**
- * The reason Add to queue is blocked for this queue, or null when it is not.
- *
- * Decided by the id alone, not the type: a mix opened from its playlist page is queued as
- * [PlaylistType.PLAYLIST] and still never ends. [AddToQueueBlock.RADIO] wins when both apply, since
- * turning Endless queue off would not lift the block then.
- *
- * An empty queue is never blocked: nothing is playing yet, and Add to queue there starts the queue
- * and plays it (#2596).
- */
-fun QueueData?.addToQueueBlock(endlessQueue: Boolean): AddToQueueBlock? =
-    when {
-        this == null || data.listTracks.isEmpty() -> null
-        this?.data?.playlistId?.isEndlessQueueId() == true -> AddToQueueBlock.RADIO
-        endlessQueue -> AddToQueueBlock.ENDLESS_QUEUE
-        else -> null
-    }
-
 enum class PlaylistType {
     PLAYLIST,
 
@@ -406,9 +383,15 @@ sealed class ToastType(
 ) {
     data object ExplicitContent : ToastType()
 
+    /** Playback stopped because [title] could not be played. */
     data class PlayerError(
-        val error: String,
-    ) : ToastType(error)
+        val title: String,
+    ) : ToastType(title)
+
+    /** [title] could not be played, and the queue went on without it. */
+    data class SongSkipped(
+        val title: String,
+    ) : ToastType(title)
 
     data class SponsorBlockSkip(
         val category: String,

@@ -163,6 +163,14 @@ interface MediaPlayerInterface {
     var crossfadeSuppressed: Boolean
 
     /**
+     * Whether songs louder than the rest are turned down, from their first sample. Only the Android player
+     * does it; the default ignores the setting.
+     */
+    var levelVolume: Boolean
+        get() = false
+        set(_) {}
+
+    /**
      * `mediaId`s of the tracks that came from the album currently loaded in the queue, or empty
      * when the queue is not an album.
      *

@@ -13,6 +13,9 @@ interface DownloadHandler {
 
     fun removeAllDownloads()
 
+    /** Carries on with downloads left unfinished when the app was last closed. */
+    fun resumeUnfinished() {}
+
     val downloads: StateFlow<Map<String, Pair<Download?, Download?>>>
 
     val downloadTask: StateFlow<Map<String, Int>>

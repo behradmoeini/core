@@ -15,10 +15,13 @@ import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadNotificationHelper
 import androidx.media3.exoplayer.offline.DownloadRequest
 import androidx.media3.exoplayer.offline.DownloadService
+import androidx.media3.exoplayer.scheduler.Requirements
 import coil3.ImageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.QUALITY
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.player.LiveStreamRegistry
@@ -30,6 +33,7 @@ import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
 import com.maxrave.logger.Logger
 import com.maxrave.media3.extension.isFullyCached
+import com.maxrave.media3.utils.mediaHttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
@@ -42,7 +46,7 @@ import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.concurrent.Executor
 
@@ -63,12 +67,18 @@ internal class DownloadUtils(
             CacheDataSource
                 .Factory()
                 .setCache(playerCache)
+                // What playing left in the cache is used when both qualities are the same. If not, the
+                // download goes by a key of its own, or it would be stitched together from the two.
+                .setCacheKeyFactory { spec ->
+                    val key = spec.key ?: spec.uri.toString()
+                    val sameQuality =
+                        runBlocking {
+                            QUALITY.itagOf(dataStoreManager.quality.first()) == QUALITY.itagOf(dataStoreManager.downloadQuality.first())
+                        }
+                    if (sameQuality) key else "download:$key"
+                }.setCacheWriteDataSinkFactory(null)
                 .setUpstreamDataSourceFactory(
-                    OkHttpDataSource.Factory(
-                        OkHttpClient
-                            .Builder()
-                            .build(),
-                    ),
+                    OkHttpDataSource.Factory(mediaHttpClient),
                 ),
         ) { dataSpec ->
             val mediaId = dataSpec.key ?: error("No media id")
@@ -103,12 +113,9 @@ internal class DownloadUtils(
                         val videoUrl = it.videoUrl
                         if (videoUrl != null && it.expiredTime > now()) {
                             Logger.d("Stream", "Video from format")
-                            val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
-                            if (!is403Url) {
-                                dataSpecReturn = dataSpec.withUri(videoUrl.toUri())
-                                resolved = true
-                                return@runBlocking
-                            }
+                            dataSpecReturn = dataSpec.withUri(videoUrl.toUri())
+                            resolved = true
+                            return@runBlocking
                         }
                     }
                     streamRepository
@@ -125,14 +132,14 @@ internal class DownloadUtils(
                 } else {
                     streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
                         val audioUrl = it.audioUrl
-                        if (audioUrl != null && it.expiredTime > now()) {
+                        // Only one of the quality asked for: it may have been stored by playing the song.
+                        val wanted = QUALITY.itagOf(dataStoreManager.downloadQuality.first())
+                        val rightQuality = it.itag == wanted || it.itag == ITAG.highQualityTwinOf(wanted)
+                        if (audioUrl != null && rightQuality && it.expiredTime > now()) {
                             Logger.d("Stream", "Audio from format")
-                            val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                            if (!is403Url) {
-                                dataSpecReturn = dataSpec.withUri(audioUrl.toUri())
-                                resolved = true
-                                return@runBlocking
-                            }
+                            dataSpecReturn = dataSpec.withUri(audioUrl.toUri())
+                            resolved = true
+                            return@runBlocking
                         }
                     }
                     streamRepository
@@ -181,7 +188,8 @@ internal class DownloadUtils(
             dataSourceFactory,
             Executor(Runnable::run),
         ).apply {
-            maxParallelDownloads = 20
+            // Each one resolves its own address: twenty at once is what gets a home network blocked.
+            maxParallelDownloads = 3
             minRetryCount = 3
             addListener(
                 MusicDownloadService.TerminalStateNotificationHelper(
@@ -285,7 +293,20 @@ internal class DownloadUtils(
         downloadManager.removeAllDownloads()
     }
 
+    override fun resumeUnfinished() {
+        if (downloadManager.currentDownloads.isEmpty()) return
+        // Started from the screen, the only moment Android allows it; the service picks up what is left.
+        runCatching { DownloadService.start(context, MusicDownloadService::class.java) }
+            .onFailure { Logger.w("Download", "Could not resume downloads: ${it.message}") }
+    }
+
     init {
+        coroutineScope.launch {
+            dataStoreManager.downloadOnWifiOnly.collect { wifiOnly ->
+                val network = if (wifiOnly == DataStoreManager.Values.TRUE) Requirements.NETWORK_UNMETERED else Requirements.NETWORK
+                withContext(Dispatchers.Main) { downloadManager.requirements = Requirements(network) }
+            }
+        }
         coroutineScope.launch {
             var previousIds = emptySet<String>()
             downloads.collect { download ->

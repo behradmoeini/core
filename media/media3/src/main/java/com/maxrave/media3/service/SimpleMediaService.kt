@@ -18,6 +18,8 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import com.maxrave.common.MEDIA_NOTIFICATION
+import com.maxrave.domain.data.entities.DownloadState
+import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.logger.Logger
 import com.maxrave.media3.R
@@ -44,6 +46,8 @@ internal class SimpleMediaService :
     private val simpleMediaSessionCallback: MediaLibrarySession.Callback by inject<MediaLibrarySession.Callback>()
 
     private val simpleMediaServiceHandler: MediaPlayerHandler by inject<MediaPlayerHandler>()
+
+    private val downloadHandler: DownloadHandler by inject<DownloadHandler>()
 
     private val binder = MusicBinder()
 
@@ -174,7 +178,10 @@ internal class SimpleMediaService :
     @UnstableApi
     override fun onTaskRemoved(rootIntent: Intent?) {
         Logger.w("Service", "Simple Media Service Task Removed")
-        if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved()) {
+        // Swiped away with nothing playing, the app has nothing left to do, unless it is downloading.
+        val idle = !player.playWhenReady || player.playbackState == Player.STATE_ENDED || player.mediaItemCount == 0
+        val downloading = downloadHandler.downloadTask.value.values.any { it == DownloadState.STATE_DOWNLOADING }
+        if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved() || (idle && !downloading)) {
             release()
             super.onTaskRemoved(rootIntent)
             exitProcess(0)

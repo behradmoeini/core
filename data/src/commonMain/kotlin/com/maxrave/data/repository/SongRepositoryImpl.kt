@@ -544,7 +544,8 @@ internal class SongRepositoryImpl(
                             emit(Pair(data.toListTrack(), newContinuation))
                         }.onFailure { exception ->
                             exception.printStackTrace()
-                            emit(Pair(null, null))
+                            // The page is still there to ask for again; a null token would say the list has ended.
+                            emit(Pair(null, continuation))
                         }
                 } else {
                     youTube
@@ -577,7 +578,8 @@ internal class SongRepositoryImpl(
                             )
                         }.onFailure {
                             Logger.e(TAG, "getContinueTrack -> Error: ${it.message}")
-                            emit(Pair(null, null))
+                            // The page is still there to ask for again; a null token would say the list has ended.
+                            emit(Pair(null, continuation))
                         }
                 }
             }

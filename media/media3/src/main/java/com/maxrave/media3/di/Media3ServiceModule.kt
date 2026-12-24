@@ -47,7 +47,9 @@ import com.maxrave.common.Config.DOWNLOAD_CACHE
 import com.maxrave.common.Config.MAIN_PLAYER
 import com.maxrave.common.Config.PLAYER_CACHE
 import com.maxrave.common.Config.SERVICE_SCOPE
+import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.common.QUALITY
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
@@ -63,6 +65,7 @@ import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
 import com.maxrave.media3.cast.CastHandoffManager
+import com.maxrave.media3.utils.mediaHttpClient
 import com.maxrave.media3.waveform.WaveformReader
 import com.maxrave.media3.cast.CastStreamResolver
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter
@@ -84,7 +87,6 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import okhttp3.OkHttpClient
 import org.koin.android.ext.koin.androidApplication
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.loadKoinModules
@@ -298,6 +300,24 @@ private fun provideResolvingDataSourceFactory(
             Logger.d("Stream", "Downloaded $mediaId")
             return@Factory dataSpec.subrange(dataSpec.uriPositionOffset, chunkLength)
         }
+        if (dataSpec.position == 0L && !mediaId.contains(MERGING_DATA_TYPE.VIDEO) && playerCache.isFullyCached(mediaId, 0L)) {
+            runBlocking(Dispatchers.IO) {
+                val wanted = QUALITY.itagOf(dataStoreManager.quality.first())
+                val stored = streamRepository.getNewFormat(mediaId).lastOrNull()?.itag
+                if (stored == ITAG.AUDIO_OPUS_LOW && wanted != ITAG.AUDIO_OPUS_LOW) {
+                    streamRepository
+                        .getStream(dataStoreManager, mediaId, isDownloading = false, isVideo = false)
+                        .lastOrNull()
+                        // Removed only with the better one in hand: with no network the old copy still plays.
+                        ?.also { playerCache.removeResource(mediaId) }
+                } else {
+                    null
+                }
+            }?.let { url ->
+                Logger.i("Stream", "$mediaId was kept in low quality, fetching it again")
+                return@Factory dataSpec.withUri(url.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+            }
+        }
         if (playerCache.isFullyCached(mediaId, dataSpec.position)) {
             // See the note above: once per track, not once per chunk.
             if (dataSpec.position == 0L) {
@@ -337,13 +357,9 @@ private fun provideResolvingDataSourceFactory(
                     val videoUrl = it.videoUrl
                     if (videoUrl != null && it.expiredTime > now()) {
                         Logger.d("Stream", "Video from format")
-                        val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
-                        Logger.d("Stream", "is 403 $is403Url")
-                        if (!is403Url) {
-                            dataSpecReturn = dataSpec.withUri(videoUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
-                            resolved = true
-                            return@runBlocking
-                        }
+                        dataSpecReturn = dataSpec.withUri(videoUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                        resolved = true
+                        return@runBlocking
                     }
                 }
                 streamRepository
@@ -363,13 +379,9 @@ private fun provideResolvingDataSourceFactory(
                     val audioUrl = it.audioUrl
                     if (audioUrl != null && it.expiredTime > now()) {
                         Logger.d("Stream", "Audio from format")
-                        val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                        Logger.d("Stream", "is 403 $is403Url")
-                        if (!is403Url) {
-                            dataSpecReturn = dataSpec.withUri(audioUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
-                            resolved = true
-                            return@runBlocking
-                        }
+                        dataSpecReturn = dataSpec.withUri(audioUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                        resolved = true
+                        return@runBlocking
                     }
                 }
                 streamRepository
@@ -537,6 +549,8 @@ private fun provideRendererFactory(context: Context): DefaultRenderersFactory =
                 ).build()
     }
 
+private const val UNFINISHED_DOWNLOAD = "unfinished:"
+
 @UnstableApi
 private fun provideCacheDataSource(
     downloadCache: SimpleCache,
@@ -547,10 +561,16 @@ private fun provideCacheDataSource(
     CacheDataSource
         .Factory()
         .setCache(downloadCache)
-        .setUpstreamDataSourceFactory(
+        // A download is used once it is whole. One still running can be of another quality than the
+        // stream, and half of each is not a song, so until then it goes by a key the cache does not have.
+        .setCacheKeyFactory { spec ->
+            val key = spec.key ?: spec.uri.toString()
+            if (downloadCache.isFullyCached(key, 0L)) key else UNFINISHED_DOWNLOAD + key
+        }.setUpstreamDataSourceFactory(
             CacheDataSource
                 .Factory()
                 .setCache(playerCache)
+                .setCacheKeyFactory { spec -> (spec.key ?: spec.uri.toString()).removePrefix(UNFINISHED_DOWNLOAD) }
                 .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context, proxy)),
         ).setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
@@ -564,8 +584,8 @@ private fun provideHttpDataSourceFactory(
     DefaultDataSource.Factory(
         context,
         OkHttpDataSource.Factory(
-            OkHttpClient
-                .Builder()
+            mediaHttpClient
+                .newBuilder()
                 .connectTimeout(30.seconds)
                 .readTimeout(30.seconds)
                 .proxy(
