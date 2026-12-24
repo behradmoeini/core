@@ -10,6 +10,7 @@ import com.maxrave.data.mapping.toTrack
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.mediaService.SponsorSkipSegments
+import com.maxrave.domain.data.player.BackupAudio
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.isBefore
 import com.maxrave.domain.extension.now
@@ -102,6 +103,11 @@ internal class StreamRepositoryImpl(
             // Fork: an RSS podcast episode is already a plain file URL; nothing to resolve.
             if (com.maxrave.domain.data.player.DirectAudio.isDirect(videoId)) {
                 emit(com.maxrave.domain.data.player.DirectAudio.urlOf(videoId))
+                return@flow
+            }
+            // Fork: a song that is only on SoundCloud (see BackupAudio); YouTube has nothing under its id.
+            if (BackupAudio.isOwn(videoId)) {
+                emit(null)
                 return@flow
             }
             val itag =
@@ -429,6 +435,8 @@ internal class StreamRepositoryImpl(
     override fun is403Url(url: String) = flow { emit(youTube.is403Url(url)) }.flowOn(Dispatchers.IO)
 
     override suspend fun invalidateFormat(videoId: String) {
+        // Fork: turned down more than once, the song is looked for on another service (see BackupAudio).
+        if (!videoId.startsWith(MERGING_DATA_TYPE.VIDEO)) BackupAudio.turnedDown(videoId)
         withContext(Dispatchers.IO) {
             localDataSource.getNewFormat(videoId)?.let { format ->
                 Logger.d("Stream", "Invalidating cached format for $videoId")

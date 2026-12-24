@@ -383,6 +383,7 @@ internal class PlaylistRepositoryImpl(
                         var continueParam =
                             result.getPlaylistContinuation()
                         var count = 0
+                        var complete = true
                         Logger.d("getPlaylistData", "playlist data: ${listContent.size}")
                         Logger.d("getPlaylistData", "continueParam: $continueParam")
 //                        else {
@@ -418,6 +419,7 @@ internal class PlaylistRepositoryImpl(
                                 }.onFailure {
                                     Logger.e("getPlaylistData", "Error: ${it.message}")
                                     continueParam = null
+                                    complete = false
                                     count++
                                 }
                         }
@@ -431,6 +433,7 @@ internal class PlaylistRepositoryImpl(
                                                 addAll(listContent)
                                             },
                                         trackCount = (playlist.trackCount + listContent.size),
+                                        complete = complete,
                                     ),
                                 ),
                             )

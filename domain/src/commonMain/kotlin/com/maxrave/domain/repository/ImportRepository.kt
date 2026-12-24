@@ -2,6 +2,7 @@ package com.maxrave.domain.repository
 
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.importdata.ImportResult
+import com.maxrave.domain.data.model.importdata.PlaylistChange
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
 
@@ -37,6 +38,22 @@ interface ImportRepository {
         thumbnail: String?,
         songs: List<SongEntity>,
     ): Long?
+
+    /**
+     * Fork: makes the local playlist [playlistId] equal to a playlist kept elsewhere: exactly [videoIds], in
+     * that order, under that name and picture (a null [title] or [thumbnail] leaves its own). A song that
+     * stays keeps its download and the date it was added. [songs] are the ones the library may not have
+     * yet; an id that is neither among them nor in the library is left out.
+     *
+     * @return what changed, or null when the playlist is no longer there.
+     */
+    suspend fun makePlaylistEqual(
+        playlistId: Long,
+        title: String?,
+        thumbnail: String?,
+        videoIds: List<String>,
+        songs: List<SongEntity>,
+    ): PlaylistChange?
 
     /**
      * Stores the songs and marks them liked as of the date beside each, on this device only. A song

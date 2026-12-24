@@ -29,6 +29,7 @@ import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.SongInfoEntity
 import com.maxrave.domain.data.entities.TranslatedLyricsEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
+import com.maxrave.domain.data.model.importdata.PlaylistChange
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.utils.FilterState
@@ -474,6 +475,18 @@ internal class LocalDataSource(
         val added = databaseDao.appendToLocalPlaylist(id, videoIds)
         added.forEach { syncRecorder.playlistTrack(id, it, inPlaylist = true) }
         return added
+    }
+
+    /** Makes playlist [id] hold exactly [videoIds] in that order, and tells the other device what changed. */
+    suspend fun replaceLocalPlaylistTracks(
+        id: Long,
+        videoIds: List<String>,
+    ): PlaylistChange? {
+        val change = databaseDao.replaceLocalPlaylistTracks(id, videoIds) ?: return null
+        change.removed.forEach { syncRecorder.playlistTrack(id, it, inPlaylist = false) }
+        change.added.forEach { syncRecorder.playlistTrack(id, it, inPlaylist = true) }
+        if (change.moved || change.added.isNotEmpty()) syncRecorder.playlistOrder(id)
+        return change
     }
 
     fun observeLocalPlaylists() = databaseDao.observeLocalPlaylists()

@@ -69,7 +69,10 @@ fun GenericMediaItem.toSongEntity(): SongEntity =
     )
 
 fun SongEntity.toGenericMediaItem(): GenericMediaItem {
-    val isSong = (this.thumbnails?.contains("w544") == true && this.thumbnails.contains("h544"))
+    val isSong =
+        (this.thumbnails?.contains("w544") == true && this.thumbnails.contains("h544")) ||
+            // Fork: a song that is only on SoundCloud has no video, and its cover is of another size.
+            com.maxrave.domain.data.player.BackupAudio.isOwn(this.videoId)
     return GenericMediaItem(
         mediaId = this.videoId,
         uri = this.videoId,
@@ -101,7 +104,8 @@ fun Track.toGenericMediaItem(): GenericMediaItem {
         ) &&
             (!thumbUrl.contains("hq720") && !thumbUrl.contains("maxresdefault")) ||
             // Fork: a podcast episode is audio only, whatever shape its cover art is.
-            com.maxrave.domain.data.player.DirectAudio.isDirect(this.videoId)
+            com.maxrave.domain.data.player.DirectAudio.isDirect(this.videoId) ||
+            com.maxrave.domain.data.player.BackupAudio.isOwn(this.videoId)
     return GenericMediaItem(
         mediaId = this.videoId,
         uri = this.videoId,

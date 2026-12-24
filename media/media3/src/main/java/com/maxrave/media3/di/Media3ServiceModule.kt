@@ -50,6 +50,7 @@ import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.common.QUALITY
+import com.maxrave.domain.data.player.BackupAudio
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
@@ -348,6 +349,28 @@ private fun provideResolvingDataSourceFactory(
             // cache that shrinks under us falls back to resolving a real URL.
             return@Factory dataSpec.subrange(dataSpec.uriPositionOffset, chunkLength)
         }
+        // Fork: a song taken from another service is one whole file on this device. It is never mixed with
+        // YouTube's bytes of the same song: it has a cache key of its own, and once a song has started
+        // from it, seeking stays in it.
+        fun DataSpec.fromBackup(path: String): DataSpec {
+            Logger.i("Stream", "$mediaId plays from another service")
+            return buildUpon()
+                .setUri(java.io.File(path).toUri())
+                .setKey("backup:${java.io.File(path).name}")
+                .build()
+        }
+        val audioOnly = !mediaId.contains(MERGING_DATA_TYPE.VIDEO)
+        if (audioOnly) {
+            val path =
+                if (dataSpec.position > 0L) {
+                    BackupAudio.current(mediaId)
+                } else if (BackupAudio.comesFirst(mediaId)) {
+                    runBlocking(Dispatchers.IO) { BackupAudio.start(mediaId) }
+                } else {
+                    null
+                }
+            if (path != null) return@Factory dataSpec.fromBackup(path)
+        }
         var dataSpecReturn: DataSpec = dataSpec
         var resolved = false
         runBlocking(Dispatchers.IO) {
@@ -401,6 +424,10 @@ private fun provideResolvingDataSourceFactory(
         // getStream above is where a live broadcast is first recognised. Its HLS playlist URL must
         // not be read as a file, so this source fails and the track is rebuilt as HLS.
         if (LiveStreamRegistry.isLive(videoId)) throw LiveStreamDetectedException(videoId)
+        if (!resolved && audioOnly && dataSpec.position == 0L) {
+            runBlocking(Dispatchers.IO) { BackupAudio.start(mediaId) }?.let { return@Factory dataSpec.fromBackup(it) }
+        }
+        if (resolved && audioOnly && dataSpec.position == 0L) BackupAudio.notUsed(mediaId)
         if (!resolved) {
             Logger.e("Stream", "Failed to resolve stream URL for $mediaId")
             throw java.io.IOException("Failed to resolve stream URL for $mediaId")

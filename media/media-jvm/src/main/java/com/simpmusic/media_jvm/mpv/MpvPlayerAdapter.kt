@@ -5,6 +5,7 @@ import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
 import com.maxrave.domain.data.player.AudioOutputKind
+import com.maxrave.domain.data.player.BackupAudio
 import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EightDOrbit
@@ -3428,6 +3429,9 @@ class MpvPlayerAdapter(
         // to merge, and nothing about it is in the format table (see StreamRepositoryImpl).
         if (LiveStreamRegistry.isLive(videoId)) return liveStreamSource(videoId, asVideo = shouldFindVideo)
 
+        // Fork: only on SoundCloud, or turned down by YouTube more than once (see BackupAudio).
+        if (BackupAudio.comesFirst(videoId)) backupSource(videoId)?.let { return it }
+
         // Try new format API (returns both audio and video URLs)
         streamRepository.getNewFormat(videoId).lastOrNull()?.let { format ->
             val audioUrl = format.audioUrl
@@ -3523,8 +3527,15 @@ class MpvPlayerAdapter(
             }
         }
 
-        return null
+        return if (shouldFindVideo) null else backupSource(videoId)
     }
+
+    /** The song as another service has it: one whole file on this device. */
+    private suspend fun backupSource(videoId: String): PlayableSource? =
+        BackupAudio.start(videoId)?.let { path ->
+            Logger.i(TAG, "$videoId plays from another service")
+            PlayableSource(isVideo = false, url = path)
+        }
 
     /** A live broadcast's HLS playlist, resolved afresh on every play — it expires within hours. */
     private suspend fun liveStreamSource(

@@ -7,6 +7,7 @@ import com.maxrave.domain.data.model.importdata.ImportData
 import com.maxrave.domain.data.model.importdata.ImportPlaylist
 import com.maxrave.domain.data.model.importdata.ImportResult
 import com.maxrave.domain.data.model.importdata.ImportSong
+import com.maxrave.domain.data.model.importdata.PlaylistChange
 import com.maxrave.domain.repository.ImportProgress
 import com.maxrave.domain.repository.ImportRepository
 import com.maxrave.domain.utils.MusicVideoType
@@ -139,6 +140,21 @@ internal class ImportRepositoryImpl(
                         videoIds,
                     ).takeIf { it != -1L }
             }
+        }
+
+    override suspend fun makePlaylistEqual(
+        playlistId: Long,
+        title: String?,
+        thumbnail: String?,
+        videoIds: List<String>,
+        songs: List<SongEntity>,
+    ): PlaylistChange? =
+        withContext(Dispatchers.IO) {
+            val playlist = localDataSource.getLocalPlaylist(playlistId) ?: return@withContext null
+            if (!title.isNullOrBlank() && title != playlist.title) localDataSource.updateLocalPlaylistTitle(title, playlistId)
+            if (!thumbnail.isNullOrBlank() && thumbnail != playlist.thumbnail) localDataSource.updateLocalPlaylistThumbnail(thumbnail, playlistId)
+            localDataSource.insertSongs(songs)
+            localDataSource.replaceLocalPlaylistTracks(playlistId, videoIds)
         }
 
     override suspend fun likeImportedSongs(songs: List<Pair<SongEntity, LocalDateTime>>) =

@@ -2,11 +2,15 @@ package com.maxrave.media3.service.download
 
 import android.content.Context
 import androidx.core.net.toUri
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.DatabaseProvider
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser
@@ -24,6 +28,7 @@ import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.common.QUALITY
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
+import com.maxrave.domain.data.player.BackupAudio
 import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
@@ -50,6 +55,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.concurrent.Executor
+
+/** Kept with a download in the cache: which file it is being made from. */
+private const val ORIGIN = "listen_origin"
+private const val YOUTUBE = ""
 
 @UnstableApi
 internal class DownloadUtils(
@@ -79,7 +88,10 @@ internal class DownloadUtils(
                     if (sameQuality) key else "download:$key"
                 }.setCacheWriteDataSinkFactory(null)
                 .setUpstreamDataSourceFactory(
-                    RangedDataSource.Factory(OkHttpDataSource.Factory(mediaHttpClient)) { mediaId ->
+                    RangedDataSource.Factory(
+                        // Fork: also opens files, for a song that came from another service (see BackupAudio).
+                        DefaultDataSource.Factory(context, OkHttpDataSource.Factory(mediaHttpClient)),
+                    ) { mediaId ->
                         Logger.w("Stream", "Address of $mediaId was turned down, the next try gets a new one")
                         runBlocking { streamRepository.invalidateFormat(mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)) }
                     },
@@ -112,6 +124,10 @@ internal class DownloadUtils(
             // instead, and let DownloadManager mark the download failed for the true reason.
             var dataSpecReturn: DataSpec = dataSpec
             var resolved = false
+            val audioOnly = !mediaId.contains(MERGING_DATA_TYPE.VIDEO)
+            if (audioOnly && BackupAudio.comesFirst(mediaId)) {
+                fromBackup(dataSpec, mediaId)?.let { return@Factory it }
+            }
             runBlocking(Dispatchers.IO) {
                 if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
                     val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
@@ -167,6 +183,9 @@ internal class DownloadUtils(
                         }
                 }
             }
+            if (!resolved && audioOnly && !LiveStreamRegistry.isLive(mediaId)) {
+                fromBackup(dataSpec, mediaId)?.let { return@Factory it }
+            }
             if (!resolved) {
                 // getStream hands a live broadcast no URL here (StreamRepositoryImpl), so say
                 // which case this is rather than a bare "failed to resolve".
@@ -179,8 +198,46 @@ internal class DownloadUtils(
                 Logger.e("Stream", "Cannot download $mediaId: $reason")
                 throw java.io.IOException("Cannot download $mediaId: $reason")
             }
+            if (audioOnly) madeFrom(mediaId, YOUTUBE)
             return@Factory dataSpecReturn
         }
+
+    /** Fork: the song as another service has it, or null. */
+    private fun fromBackup(
+        dataSpec: DataSpec,
+        mediaId: String,
+    ): DataSpec? {
+        val path = runBlocking(Dispatchers.IO) { BackupAudio.source?.fileFor(mediaId) } ?: return null
+        val file = java.io.File(path)
+        madeFrom(mediaId, file.name)
+        Logger.i("Stream", "$mediaId is downloaded from another service")
+        return dataSpec
+            .buildUpon()
+            .setUri(file.toUri())
+            // Away from what playing left in the cache under the song's own key.
+            .setKey("backup:${file.name}")
+            .build()
+    }
+
+    /**
+     * Notes which file a download is made from ([YOUTUBE] or one of another service's). The same song from
+     * two places is two different files, and a download stitched from both would not play: when bytes of
+     * the other one are there already they are thrown away and this try fails, so the next starts at zero.
+     */
+    private fun madeFrom(
+        mediaId: String,
+        origin: String,
+    ) {
+        val known = downloadCache.getContentMetadata(mediaId)
+        if (known.get(ORIGIN, YOUTUBE) == origin) return
+        val begun = downloadCache.getCachedSpans(mediaId).isNotEmpty() || ContentMetadata.getContentLength(known) != C.LENGTH_UNSET.toLong()
+        if (begun) downloadCache.removeResource(mediaId)
+        val note = ContentMetadataMutations().set(ORIGIN, origin)
+        ContentMetadataMutations.setContentLength(note, C.LENGTH_UNSET.toLong())
+        downloadCache.applyContentMetadataMutations(mediaId, note)
+        if (begun) throw java.io.IOException("$mediaId starts over from another source")
+    }
+
     val downloadNotificationHelper =
         DownloadNotificationHelper(
             context,

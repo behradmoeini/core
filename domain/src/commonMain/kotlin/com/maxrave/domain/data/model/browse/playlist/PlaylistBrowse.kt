@@ -18,4 +18,6 @@ data class PlaylistBrowse(
     val year: String,
     val shuffleEndpoint: YouTubeWatchEndpoint? = null,
     val radioEndpoint: YouTubeWatchEndpoint? = null,
+    /** Fork: false when a later page could not be read, so [tracks] stops short of the playlist's end. */
+    val complete: Boolean = true,
 )

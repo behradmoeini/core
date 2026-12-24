@@ -2,6 +2,7 @@ package com.simpmusic.media_jvm.download
 
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.DownloadState
+import com.maxrave.domain.data.player.BackupAudio
 import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
@@ -115,7 +116,12 @@ internal class DownloadUtils(
                     videoId = videoId,
                     isVideo = false,
                 ).collect { state ->
-                    if (state.isError) {
+                    // Fork: YouTube did not hand it over, so another service is asked before giving up.
+                    if (state.isError && keepFromBackup(videoId)) {
+                        songRepository.updateDownloadState(videoId, DownloadState.STATE_DOWNLOADED)
+                        publishDownloadTask(videoId, DownloadState.STATE_DOWNLOADED)
+                        onDownloadFinished(videoId, title, succeeded = true)
+                    } else if (state.isError) {
                         songRepository.updateDownloadState(
                             videoId,
                             DownloadState.STATE_NOT_DOWNLOADED,
@@ -133,6 +139,24 @@ internal class DownloadUtils(
                 }
         }
     }
+
+    /** The song as another service has it, put where a download belongs. False when none has it. */
+    private suspend fun keepFromBackup(videoId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val file = BackupAudio.source?.fileFor(videoId)?.let(::File) ?: return@withContext false
+                val folder = File(getDownloadPath()).apply { mkdirs() }
+                // What is left of YouTube's half file goes, or it would be found first.
+                folder.listFiles()?.filter { it.name.contains(videoId) }?.forEach { it.delete() }
+                val part = File(folder, "$videoId.part")
+                file.copyTo(part, overwrite = true)
+                part.renameTo(File(folder, "$videoId.m4a"))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Logger.e(TAG, "Backup download failed: ${e.message}")
+                false
+            }
+        }
 
     /** One at a time: an episode is tens of megabytes, and a whole book is dozens of them. */
     private val directAudioLock = Mutex()

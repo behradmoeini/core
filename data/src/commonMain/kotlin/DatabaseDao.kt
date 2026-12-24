@@ -42,6 +42,7 @@ import com.maxrave.domain.data.entities.analytics.query.TopPlayedAlbum
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtist
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtistTime
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedTracks
+import com.maxrave.domain.data.model.importdata.PlaylistChange
 import com.maxrave.domain.data.type.PlaylistType
 import com.maxrave.domain.data.type.RecentlyType
 import com.maxrave.domain.extension.now
@@ -727,6 +728,42 @@ interface DatabaseDao {
         }
         updateLocalPlaylistTracks(rows.map { it.songId } + added, playlistId)
         return added
+    }
+
+    /**
+     * Makes playlist [playlistId] hold exactly [videoIds], in that order, in one transaction. A song that
+     * stays keeps the date it was added. Every id must already have a `song` row.
+     *
+     * @return what changed, or null when the playlist is not there.
+     */
+    @Transaction
+    suspend fun replaceLocalPlaylistTracks(
+        playlistId: Long,
+        videoIds: List<String>,
+    ): PlaylistChange? {
+        val playlist = getLocalPlaylist(playlistId) ?: return null
+        val rows = getAllPlaylistPairSongByPosition(playlistId)
+        val held = rows.groupBy { it.songId }
+        val wanted = videoIds.distinct().filter { it in held || getSong(it) != null }
+        val removed = held.keys - wanted.toHashSet()
+        removed.forEach { deletePairSongLocalPlaylist(playlistId, it) }
+        val addedAt = now()
+        val added = mutableListOf<String>()
+        wanted.forEachIndexed { position, videoId ->
+            val row = held[videoId]?.first()
+            // The same song twice cannot be told apart by order: one row of it stays.
+            held[videoId]?.drop(1)?.forEach { deletePairSongLocalPlaylistRow(playlistId, videoId, it.id) }
+            if (row == null) {
+                added += videoId
+                insertPairSongLocalPlaylist(PairSongLocalPlaylist(playlistId = playlistId, songId = videoId, position = position, inPlaylist = addedAt))
+            } else if (row.position != position) {
+                insertPairSongLocalPlaylist(row.copy(position = position))
+            }
+        }
+        val before = rows.map { it.songId }.distinct()
+        val moved = before.filter { it !in removed } != wanted.filter { it in held }
+        if (playlist.tracks != wanted) updateLocalPlaylistTracks(wanted, playlistId)
+        return PlaylistChange(added, removed.toList(), moved)
     }
 
     /* Your library, live: each list comes again by itself when one of its rows changes. */
