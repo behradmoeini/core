@@ -102,7 +102,6 @@ internal class DownloadUtils(
                     streamRepository.getNewFormat(id).lastOrNull()?.let {
                         val videoUrl = it.videoUrl
                         if (videoUrl != null && it.expiredTime > now()) {
-                            Logger.d("Stream", videoUrl)
                             Logger.d("Stream", "Video from format")
                             val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
                             if (!is403Url) {
@@ -127,7 +126,6 @@ internal class DownloadUtils(
                     streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
                         val audioUrl = it.audioUrl
                         if (audioUrl != null && it.expiredTime > now()) {
-                            Logger.d("Stream", audioUrl)
                             Logger.d("Stream", "Audio from format")
                             val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
                             if (!is403Url) {

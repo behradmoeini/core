@@ -168,7 +168,8 @@ class BrowserCookieTest {
             record(".youtube.com", "other-path", "exclude", path = "/account"),
         )
         val result = BrowserCookieRecord.toYouTubeCookies(records, nowSeconds = 10)
-        assertEquals("SAPISID=domain; music=include", result.cookie)
+        // Which cookies are sent is what matters; their order in the header does not.
+        assertEquals(setOf("SAPISID=domain", "music=include"), result.cookie.split("; ").toSet())
         assertFalse(result.netscapeCookie.contains("lookalike"))
         assertFalse(result.netscapeCookie.contains("expired"))
         assertTrue(result.netscapeCookie.contains("youtube.com\tFALSE\t/\tTRUE\t0\thost-only\texclude"))

@@ -7,9 +7,10 @@ data class MusicCardShelfRenderer(
     val title: Runs,
     val subtitle: Runs,
     val thumbnail: ThumbnailRenderer,
-    val header: Header,
+    // Search cards stopped carrying a header in 2026.
+    val header: Header? = null,
     val contents: List<Content>?,
-    val buttons: List<Button>,
+    val buttons: List<Button>? = null,
     val onTap: NavigationEndpoint,
     val subtitleBadges: List<Badges>?,
 ) {

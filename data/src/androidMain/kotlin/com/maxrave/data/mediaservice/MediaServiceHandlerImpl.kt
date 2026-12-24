@@ -1506,6 +1506,8 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun loadMore() {
+        // Fork: the rest of this queue is on its way (GrowingQueue); a radio must not get in between.
+        if (com.maxrave.domain.recommendation.GrowingQueue.isGrowing(_queueData.value.data.playlistId)) return
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         // Separate local and remote data
         // Local Add Prefix to PlaylistID to differentiate between local and remote

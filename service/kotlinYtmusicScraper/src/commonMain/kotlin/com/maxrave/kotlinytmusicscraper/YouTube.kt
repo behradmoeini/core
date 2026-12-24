@@ -1,5 +1,7 @@
 package com.maxrave.kotlinytmusicscraper
 
+import io.ktor.http.HttpStatusCode
+import io.ktor.client.plugins.ClientRequestException
 import com.eygraber.uri.toKmpUri
 import com.maxrave.common.ITAG
 import com.maxrave.domain.data.model.radiobuilder.RadioBuilder
@@ -83,6 +85,7 @@ import com.maxrave.kotlinytmusicscraper.pages.PlaylistContinuationPage
 import com.maxrave.kotlinytmusicscraper.pages.PlaylistPage
 import com.maxrave.kotlinytmusicscraper.pages.RadioBuilderParser
 import com.maxrave.kotlinytmusicscraper.pages.RelatedPage
+import com.maxrave.kotlinytmusicscraper.pages.SearchOverviewPage
 import com.maxrave.kotlinytmusicscraper.pages.SearchPage
 import com.maxrave.kotlinytmusicscraper.pages.SearchResult
 import com.maxrave.kotlinytmusicscraper.pages.SearchSuggestionPage
@@ -276,6 +279,22 @@ class YouTube {
             "https://pipedapi-libre.kavin.rocks",
         )
 
+    /** The unfiltered search: everything for [query] in one request. [exact] keeps YouTube from correcting the spelling. */
+    suspend fun searchOverview(
+        query: String,
+        exact: Boolean = false,
+    ): Result<SearchOverviewPage> =
+        runCatching {
+            val params = if (exact) SearchFilter.EXACT_SPELLING.value else null
+            SearchOverviewPage.from(ytMusic.search(WEB_REMIX, query, params).body<SearchResponse>())
+        }
+
+    /** True when [error] is YouTube turning this connection's requests away, not a failed connection. */
+    fun isRefusal(error: Throwable): Boolean =
+        (error as? ClientRequestException)?.response?.status?.let {
+            it == HttpStatusCode.Forbidden || it == HttpStatusCode.TooManyRequests
+        } == true
+
     /**
      * Search for a song, album, artist, playlist, etc.
      * @param query the search query
@@ -342,23 +361,17 @@ class YouTube {
      */
     suspend fun searchContinuation(continuation: String): Result<SearchResult> =
         runCatching {
-            val response = ytMusic.search(WEB_REMIX, continuation = continuation).body<SearchResponse>()
+            val shelf =
+                ytMusic
+                    .search(WEB_REMIX, continuation = continuation)
+                    .body<SearchResponse>()
+                    .continuationContents
+                    ?.musicShelfContinuation
+            val rows = shelf?.contents.orEmpty()
             SearchResult(
-                items =
-                    response.continuationContents
-                        ?.musicShelfContinuation
-                        ?.contents
-                        ?.mapNotNull {
-                            SearchPage.toYTItem(it.musicResponsiveListItemRenderer)
-                        }!!,
-                listPodcast =
-                    response.continuationContents.musicShelfContinuation.contents
-                        .mapNotNull {
-                            SearchPage.toPodcast(it.musicResponsiveListItemRenderer)
-                        }.orEmpty(),
-                continuation =
-                    response.continuationContents.musicShelfContinuation.continuations
-                        ?.getContinuation(),
+                items = rows.mapNotNull { SearchPage.toYTItem(it.musicResponsiveListItemRenderer) },
+                listPodcast = rows.mapNotNull { SearchPage.toPodcast(it.musicResponsiveListItemRenderer) },
+                continuation = shelf?.continuations?.getContinuation(),
             )
         }
 
@@ -1436,9 +1449,6 @@ class YouTube {
                     ?: ytInitialData.responseContext.webResponseContextExtensionData
                         ?.ytConfigData
                         ?.visitorData
-            Logger.d(TAG, "Visitor Data $visitorData")
-            Logger.d(TAG, "New Cookie $cookie")
-            Logger.d(TAG, "Playback Tracking $playbackTracking")
             return Triple(cookie, visitorData ?: this@YouTube.visitorData ?: "", playbackTracking)
         } catch (e: Exception) {
             e.printStackTrace()
@@ -1540,12 +1550,8 @@ class YouTube {
                     ?.let { addAll(it) }
             },
         )
-        listUrlSig.forEach {
-            Logger.d(TAG, "YouTube NewPipe URL $it")
-        }
         val randomUrl = listUrlSig.randomOrNull() ?: return null
         if (listUrlSig.isNotEmpty() && !is403Url(randomUrl)) {
-            Logger.d(TAG, "YouTube NewPipe Found URL $randomUrl")
             return decodedSigResponse
         } else {
             Logger.d(TAG, "YouTube NewPipe No URL Found")
@@ -2105,6 +2111,9 @@ class YouTube {
             val FILTER_FEATURED_PLAYLIST: SearchFilter = SearchFilter("EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D")
             val FILTER_COMMUNITY_PLAYLIST: SearchFilter = SearchFilter("EgeKAQQoAEABagoQAxAEEAoQCRAF")
             val FILTER_PODCAST: SearchFilter = SearchFilter("EgWKAQJQAWoIEBAQERADEBU%3D")
+
+            /** What "Search instead for …" sends: no filter, no spelling correction. */
+            val EXACT_SPELLING: SearchFilter = SearchFilter("QgIIAQ%3D%3D")
         }
     }
 

@@ -48,3 +48,16 @@ data class PlayHistoryRow(
     val listenedSecond: Long,
     val durationSecond: Long,
 )
+
+/**
+ * A queue whose songs are still being looked up one after another (a chart, a mix). While its id is
+ * here the player waits for them instead of filling the end of the queue with a radio.
+ */
+object GrowingQueue {
+    const val ID_PREFIX = "LISTEN-LIST-"
+
+    @kotlin.concurrent.Volatile
+    var id: String? = null
+
+    fun isGrowing(playlistId: String?): Boolean = playlistId != null && playlistId == id
+}

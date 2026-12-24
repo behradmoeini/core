@@ -211,8 +211,12 @@ interface DatabaseDao {
     }
 
     // Get search history
-    @Query("SELECT * FROM search_history")
+    // rowid is the order of insertion: the newest search is the last one.
+    @Query("SELECT * FROM search_history ORDER BY rowid")
     suspend fun getSearchHistory(): List<SearchHistory>
+
+    @Query("DELETE FROM search_history WHERE `query` = :query")
+    suspend fun deleteSearchHistory(query: String)
 
     @Query("DELETE FROM search_history")
     suspend fun deleteSearchHistory()
