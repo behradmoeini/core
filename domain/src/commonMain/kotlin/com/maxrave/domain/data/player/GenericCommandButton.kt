@@ -16,4 +16,9 @@ sealed class GenericCommandButton {
     ) : GenericCommandButton()
 
     data object Radio : GenericCommandButton()
+
+    /** 15 seconds back and 30 forward, shown for spoken word in place of the music buttons. */
+    data object SkipBack : GenericCommandButton()
+
+    data object SkipForward : GenericCommandButton()
 }

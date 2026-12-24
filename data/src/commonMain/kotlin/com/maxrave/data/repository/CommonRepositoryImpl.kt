@@ -7,7 +7,6 @@ import com.maxrave.domain.data.entities.NotificationEntity
 import com.maxrave.domain.data.model.cookie.CookieItem
 import com.maxrave.domain.data.model.library.LibraryCollectionPreview
 import com.maxrave.domain.data.model.library.LibraryOverview
-import com.maxrave.domain.data.model.promo.Promo
 import com.maxrave.domain.data.type.RecentlyType
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.CommonRepository
@@ -171,7 +170,7 @@ internal class CommonRepositoryImpl(
                 }
             // Observe job: push cached TIDAL credentials from DataStore into YouTube.
             // Only override when non-blank — credentials are not hard-coded, so an empty cache
-            // just leaves TIDAL disabled until the remote config is fetched.
+            // just leaves TIDAL disabled.
             val tidalCredentialJob =
                 launch {
                     combine(
@@ -184,36 +183,10 @@ internal class CommonRepositoryImpl(
                             if (secret.isNotBlank()) youTube.tidalClientSecret = secret
                         }
                 }
-            // Fetch job: pull the latest TIDAL credentials from GitHub raw on each launch
-            // (async, non-blocking). On success we persist into DataStore; the observe job
-            // above then propagates the new values into YouTube reactively.
-            val tidalRemoteConfigJob =
-                launch {
-                    youTube
-                        .getTidalRemoteConfig(dev = isDevBuild)
-                        .onSuccess { config ->
-                            // Persist only non-blank fields so a malformed/partial file never
-                            // wipes a previously cached value. No need to diff against the current
-                            // value — the observe job's distinctUntilChanged already prevents
-                            // redundant pushes into YouTube.
-                            config.tidalClientId
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { dataStoreManager.setTidalClientId(it) }
-                            config.tidalClientSecret
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { dataStoreManager.setTidalClientSecret(it) }
-                            // Home decides the banner from whatever block is saved when its turn
-                            // comes: a fetch that lands first serves this launch, a slower one the
-                            // next. No block means no campaign, so "[]" clears it; an unchanged block
-                            // costs nothing, DataStore skips equal writes.
-                            dataStoreManager.putString(
-                                Promo.cacheKey(isDevBuild),
-                                config.promos?.toString() ?: "[]",
-                            )
-                        }.onFailure {
-                            Logger.e("RemoteConfig", "TIDAL remote config fetch failed: ${it.message}")
-                        }
-                }
+            // Fork: nothing is fetched here. Upstream reads a file of its own on every launch (TIDAL
+            // credentials, and banners that can open any link), which would let that repo change what
+            // this app shows. A device that already has credentials keeps them; AutoMix on another one
+            // works without TIDAL's tempo and key.
             val aiClientProviderJob =
                 launch {
                     dataStoreManager.aiProvider.collectLatest { provider ->

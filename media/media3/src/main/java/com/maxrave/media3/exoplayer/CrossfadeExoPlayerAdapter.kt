@@ -28,6 +28,7 @@ import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.GenericCastState
@@ -39,6 +40,7 @@ import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.automix.TransitionPlanner
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
+import com.maxrave.domain.data.player.SpokenWord
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
@@ -285,16 +287,16 @@ internal class CrossfadeExoPlayerAdapter(
                 }
 
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                    // Temporary loss (e.g. an incoming call): pause and remember to resume. Focus is
-                    // not held until it comes back, so a play meanwhile asks for it again (#2207).
-                    hasAudioFocus = false
-                    resumeOnFocusGain =
-                        internalState == InternalState.PLAYING ||
-                        (internalState == InternalState.PREPARING && internalPlayWhenReady)
-                    pause()
+                    pauseUntilFocusReturns()
                 }
 
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    // Fork: words spoken under a navigation prompt are words missed, so an episode
+                    // stops for the prompt and carries on after it.
+                    if (isCurrentDirectAudio()) {
+                        pauseUntilFocusReturns()
+                        return@OnAudioFocusChangeListener
+                    }
                     // Lower the volume instead of pausing (e.g. a navigation prompt).
                     // Skip during crossfade — the ramp owns volume and would override this.
                     if (!isCrossfading) currentPlayer?.volume = internalVolume * duckVolumeFactor
@@ -302,19 +304,45 @@ internal class CrossfadeExoPlayerAdapter(
             }
         }
 
-    private val audioFocusRequest: AudioFocusRequest by lazy {
+    /**
+     * Temporary loss (e.g. an incoming call): pause and remember to resume. Focus is not held until
+     * it comes back, so a play meanwhile asks for it again (#2207).
+     */
+    private fun pauseUntilFocusReturns() {
+        hasAudioFocus = false
+        resumeOnFocusGain =
+            internalState == InternalState.PLAYING ||
+            (internalState == InternalState.PREPARING && internalPlayWhenReady)
+        pause()
+    }
+
+    private val audioFocusRequest: AudioFocusRequest by lazy { buildFocusRequest(spoken = false) }
+
+    // Fork: asked for as speech that pauses, or the system lowers the volume by itself and never says so.
+    private val spokenFocusRequest: AudioFocusRequest by lazy { buildFocusRequest(spoken = true) }
+
+    /** Which of the two requests the focus held now was asked for with. */
+    private var focusHeldForSpoken = false
+
+    private fun buildFocusRequest(spoken: Boolean): AudioFocusRequest =
         AudioFocusRequest
             .Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 android.media.AudioAttributes
                     .Builder()
                     .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build(),
+                    .setContentType(
+                        if (spoken) {
+                            android.media.AudioAttributes.CONTENT_TYPE_SPEECH
+                        } else {
+                            android.media.AudioAttributes.CONTENT_TYPE_MUSIC
+                        },
+                    ).build(),
             ).setOnAudioFocusChangeListener(audioFocusListener)
-            .setWillPauseWhenDucked(false)
+            .setWillPauseWhenDucked(spoken)
             .build()
-    }
+
+    private fun isCurrentDirectAudio(): Boolean = DirectAudio.isDirect(currentMediaItem?.mediaId)
 
     /**
      * Requests app-level audio focus unless it is held. [hasAudioFocus] follows the focus changes:
@@ -326,9 +354,12 @@ internal class CrossfadeExoPlayerAdapter(
      */
     private fun requestAudioFocusInternal(): Boolean {
         val am = audioManager ?: return true
-        if (hasAudioFocus) return true
-        val granted = am.requestAudioFocus(audioFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val spoken = isCurrentDirectAudio()
+        if (hasAudioFocus && spoken == focusHeldForSpoken) return true
+        val request = if (spoken) spokenFocusRequest else audioFocusRequest
+        val granted = am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         hasAudioFocus = granted
+        if (granted) focusHeldForSpoken = spoken
         // Holding focus again by request rather than by a GAIN (Play pressed during a transient loss:
         // the transient owner is the one that loses it, so no GAIN follows) ends the wait to resume,
         // or a later GAIN after ducking would restart playback the user had paused since.
@@ -1016,13 +1047,15 @@ internal class CrossfadeExoPlayerAdapter(
     }
 
     override fun seekBack() {
-        val newPosition = (currentPosition - 5000).coerceAtLeast(0)
+        val step = if (isCurrentDirectAudio()) SpokenWord.SKIP_BACK_MS else 5000L
+        val newPosition = (currentPosition - step).coerceAtLeast(0)
         seekTo(newPosition)
     }
 
     override fun seekForward() {
         val end = duration.takeIf { it > 0 } ?: cachedDuration
-        val newPosition = (currentPosition + 5000).coerceAtMost(end)
+        val step = if (isCurrentDirectAudio()) SpokenWord.SKIP_FORWARD_MS else 5000L
+        val newPosition = (currentPosition + step).coerceAtMost(end)
         seekTo(newPosition)
     }
 
@@ -1858,13 +1891,16 @@ internal class CrossfadeExoPlayerAdapter(
      */
     private fun loadAndPlayTrackInternal(
         index: Int,
-        startPositionMs: Long,
+        requestedStartMs: Long,
         shouldPlay: Boolean,
     ) {
         if (index !in playlist.indices) return
 
         val mediaItem = playlist[index]
         val videoId = mediaItem.mediaId
+        // Fork: an episode or chapter begins where it was left, however it comes to play: a tap,
+        // Next, or the one before it ending.
+        val startPositionMs = if (requestedStartMs > 0L) requestedStartMs else SpokenWord.startPositionOf(videoId)
 
         // While casting, playback starts on the receiver — never on a local ExoPlayer.
         castPlaybackRouter?.takeIf { isCastActive }?.let { router ->
@@ -1928,7 +1964,11 @@ internal class CrossfadeExoPlayerAdapter(
                         val pwf = createExoPlayerInstance(mediaItem.mediaId)
                         player = pwf.player
                         playerFilter = pwf.filter
-                        player.setMediaItem(mediaItem.toMedia3MediaItem())
+                        if (startPositionMs > 0L) {
+                            player.setMediaItem(mediaItem.toMedia3MediaItem(), startPositionMs)
+                        } else {
+                            player.setMediaItem(mediaItem.toMedia3MediaItem())
+                        }
                         player.prepare()
                     }
 
@@ -1980,8 +2020,8 @@ internal class CrossfadeExoPlayerAdapter(
                     player.playbackParameters = PlaybackParameters(internalPlaybackSpeed, internalPlaybackPitch)
                     player.skipSilenceEnabled = internalSkipSilence
 
-                    // Seek if needed
-                    if (startPositionMs > 0) {
+                    // Seek if needed: a player made above already starts there
+                    if (startPositionMs > 0 && cachedPlayerEntry != null) {
                         player.seekTo(startPositionMs)
                     }
 
@@ -2413,8 +2453,7 @@ internal class CrossfadeExoPlayerAdapter(
 
     /** Podcast and audiobook episodes are spoken word; never overlap them with crossfade. */
     private fun isCurrentOrNextDirectAudio(): Boolean =
-        currentMediaItem?.mediaId?.let(com.maxrave.domain.data.player.DirectAudio::isDirect) == true ||
-            playlist.getOrNull(getNextMediaItemIndex())?.mediaId?.let(com.maxrave.domain.data.player.DirectAudio::isDirect) == true
+        isCurrentDirectAudio() || DirectAudio.isDirect(playlist.getOrNull(getNextMediaItemIndex())?.mediaId)
 
     /**
      * Handle track end - mirrors GstreamerPlayerAdapter.handleTrackEndInternal()

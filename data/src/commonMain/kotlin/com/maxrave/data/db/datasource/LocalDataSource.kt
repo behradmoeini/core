@@ -92,6 +92,8 @@ internal class LocalDataSource(
         offset,
     )
 
+    fun getDownloadedSpokenWord() = databaseDao.getDownloadedSpokenWord()
+
     fun getDownloadedVideoIdListFromListVideoIdAsFlow(listVideoId: List<String>) = databaseDao.getDownloadedVideoIdByListVideoId(listVideoId)
 
     suspend fun getDownloadingSongs(
@@ -277,6 +279,15 @@ internal class LocalDataSource(
         syncRecorder.flag(SyncKind.SONG_LIKE, videoId, liked == 1)
     }
 
+    /** Likes [videoId] as of [likedAt], the place it takes in Liked songs. */
+    suspend fun likeAt(
+        videoId: String,
+        likedAt: LocalDateTime,
+    ) {
+        databaseDao.updateLiked(1, videoId, likedAt)
+        syncRecorder.flag(SyncKind.SONG_LIKE, videoId, true)
+    }
+
     suspend fun updateDurationSeconds(
         durationSeconds: Int,
         videoId: String,
@@ -454,6 +465,26 @@ internal class LocalDataSource(
         }
         return id
     }
+
+    /** The ids of [videoIds] that playlist [id] did not hold yet and now does. */
+    suspend fun appendToLocalPlaylist(
+        id: Long,
+        videoIds: List<String>,
+    ): List<String> {
+        val added = databaseDao.appendToLocalPlaylist(id, videoIds)
+        added.forEach { syncRecorder.playlistTrack(id, it, inPlaylist = true) }
+        return added
+    }
+
+    fun observeLocalPlaylists() = databaseDao.observeLocalPlaylists()
+
+    fun observeSavedPlaylists() = databaseDao.observeSavedPlaylists()
+
+    fun observeSavedAlbums() = databaseDao.observeSavedAlbums()
+
+    fun observeFollowedArtists() = databaseDao.observeFollowedArtists()
+
+    fun observeFavoritePodcasts() = databaseDao.observeFavoritePodcasts()
 
     suspend fun deleteLocalPlaylist(id: Long) {
         // Read first: once the row is gone there is no syncId left to tell the other device.

@@ -121,6 +121,8 @@ internal class SimpleMediaSessionCallback(
                 .add(SessionCommand(MEDIA_CUSTOM_COMMAND.REPEAT, Bundle()))
                 .add(SessionCommand(MEDIA_CUSTOM_COMMAND.RADIO, Bundle()))
                 .add(SessionCommand(MEDIA_CUSTOM_COMMAND.SHUFFLE, Bundle()))
+                .add(SessionCommand(MEDIA_CUSTOM_COMMAND.SKIP_BACK, Bundle()))
+                .add(SessionCommand(MEDIA_CUSTOM_COMMAND.SKIP_FORWARD, Bundle()))
                 .add(SessionCommand(MEDIA_CUSTOM_COMMAND.GET_PLATFORM_TOKEN, Bundle()))
                 .build()
         return MediaSession.ConnectionResult
@@ -190,6 +192,14 @@ internal class SimpleMediaSessionCallback(
                 scope.launch {
                     mediaPlayerHandler.onPlayerEvent(PlayerEvent.Shuffle)
                 }
+            }
+
+            MEDIA_CUSTOM_COMMAND.SKIP_BACK -> {
+                scope.launch { mediaPlayerHandler.onPlayerEvent(PlayerEvent.Backward) }
+            }
+
+            MEDIA_CUSTOM_COMMAND.SKIP_FORWARD -> {
+                scope.launch { mediaPlayerHandler.onPlayerEvent(PlayerEvent.Forward) }
             }
 
             MEDIA_CUSTOM_COMMAND.GET_PLATFORM_TOKEN -> {

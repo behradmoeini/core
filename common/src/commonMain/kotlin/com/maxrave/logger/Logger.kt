@@ -23,9 +23,13 @@ object Logger {
 
     const val APP_LOG = "app"
     const val ERROR_LOG = "error"
-    // Fork: enough room for about a week of Info lines (60 MB app log, 5 MB error log).
-    private const val APP_LOG_FILES = 12
-    private const val ERROR_LOG_FILES = 5
+
+    // At most 6 MB of app log and 1 MB of errors: a day or more of Info lines, and as much as an
+    // export reads.
+    private const val APP_LOG_FILES = 4
+    private const val APP_LOG_BYTES = 1_500_000L
+    private const val ERROR_LOG_FILES = 2
+    private const val ERROR_LOG_BYTES = 500_000L
 
     /** The folder [enableFileLogging] writes to; null while the log only reaches Logcat/console. */
     var logDirectory: String? = null
@@ -36,7 +40,7 @@ object Logger {
      * [ERROR_LOG]. Debug stays on Logcat/console only. Called once at startup by each app.
      *
      * Kermit's RollingFileLogWriter writes on a thread of its own, so a caller never waits on the
-     * disk, and rolls each file over by size, so the folder never grows past about 4 MB.
+     * disk, and rolls each file over by size, so the folder never grows past the sizes above.
      */
     fun enableFileLogging(directory: String) {
         if (logDirectory != null) return
@@ -44,10 +48,43 @@ object Logger {
         // The writer opens its file but never creates the folder, and a missing one only drops lines.
         runCatching { SystemFileSystem.createDirectories(path) }
         logDirectory = directory
+        deleteFilesPastLimit()
         logger.addLogWriter(
-            LevelFileWriter(path, APP_LOG, rollOnSize = 5_000_000, maxLogFiles = APP_LOG_FILES, minSeverity = Severity.Info),
-            LevelFileWriter(path, ERROR_LOG, rollOnSize = 1_000_000, maxLogFiles = ERROR_LOG_FILES, minSeverity = Severity.Error),
+            LevelFileWriter(path, APP_LOG, rollOnSize = APP_LOG_BYTES, maxLogFiles = APP_LOG_FILES, minSeverity = Severity.Info),
+            LevelFileWriter(path, ERROR_LOG, rollOnSize = ERROR_LOG_BYTES, maxLogFiles = ERROR_LOG_FILES, minSeverity = Severity.Error),
         )
+    }
+
+    /** Files an earlier build kept (it had 12 of 5 MB); the writer only ever touches its own numbers. */
+    private fun deleteFilesPastLimit() {
+        val directory = logDirectory ?: return
+        for ((name, count) in listOf(APP_LOG to APP_LOG_FILES, ERROR_LOG to ERROR_LOG_FILES)) {
+            for (index in count until 20) {
+                runCatching { SystemFileSystem.delete(Path(directory, "$name-$index.log"), mustExist = false) }
+            }
+        }
+    }
+
+    /**
+     * Empties the log for good: every `.log` file in the folder, the crash and audio ones beside
+     * [APP_LOG] and [ERROR_LOG] included. The two live files are emptied rather than deleted, since
+     * their writers hold them open and append; what comes next starts at the top again.
+     */
+    fun clearFiles() {
+        val directory = logDirectory ?: return
+        val live = setOf("$APP_LOG.log", "$ERROR_LOG.log")
+        runCatching { SystemFileSystem.list(Path(directory)) }
+            .getOrDefault(emptyList())
+            .filter { it.name.endsWith(".log") }
+            .forEach { file ->
+                runCatching {
+                    if (file.name in live) {
+                        SystemFileSystem.sink(file, append = false).close()
+                    } else {
+                        SystemFileSystem.delete(file, mustExist = false)
+                    }
+                }
+            }
     }
 
     /**

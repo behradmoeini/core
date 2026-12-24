@@ -40,14 +40,19 @@ import com.maxrave.kotlinytmusicscraper.pages.NextPage
 import com.maxrave.kotlinytmusicscraper.parser.getPlaylistContinuation
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.DateTimeUnit
@@ -60,6 +65,10 @@ import kotlin.math.pow
 
 private const val TAG = "SongRepositoryImpl"
 private const val COMMENTS_TAG = "Comments"
+
+/** Songs of other sources (a podcast file, an audiobook part) have ids YouTube does not know. */
+private val YOUTUBE_VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
+private const val YOUTUBE_LIKE_GAP_MS = 400L
 
 internal class SongRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
@@ -149,6 +158,8 @@ internal class SongRepositoryImpl(
                 },
             )
         }.flowOn(Dispatchers.IO)
+
+    override fun getDownloadedSpokenWord(): Flow<List<SongEntity>> = localDataSource.getDownloadedSpokenWord()
 
     override fun getDownloadingSongs(): Flow<List<SongEntity>?> =
         flow {
@@ -406,17 +417,26 @@ internal class SongRepositoryImpl(
                 downloadHandler.downloadTrack(videoId, song.title, song.thumbnails.orEmpty())
             }
         }
-//        if (dataStoreManager.combineLocalAndYouTubeLiked.first() == TRUE) {
-//            if (likeStatus == 1) {
-//                addToYouTubeLiked(videoId).collect { result ->
-//                    Logger.d(TAG, "updateLikeStatus -> addToYouTubeLiked: $result")
-//                }
-//            } else {
-//                removeFromYouTubeLiked(videoId).collect { result ->
-//                    Logger.d(TAG, "updateLikeStatus -> removeFromYouTubeLiked: $result")
-//                }
-//            }
-//        }
+        if (YOUTUBE_VIDEO_ID.matches(videoId) && dataStoreManager.loggedIn.first() == TRUE) {
+            likesForYouTube.trySend(videoId to (likeStatus == 1))
+        }
+    }
+
+    /**
+     * Likes on their way to the listener's YouTube account, so a song liked here is in "Liked Music"
+     * there too. They go one at a time, in the order they were made, and never hold up the heart: a
+     * selection of a hundred songs must not become a hundred requests at once.
+     */
+    private val likesForYouTube = Channel<Pair<String, Boolean>>(Channel.UNLIMITED)
+
+    init {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            for ((videoId, liked) in likesForYouTube) {
+                val result = (if (liked) addToYouTubeLiked(videoId) else removeFromYouTubeLiked(videoId)).lastOrNull()
+                Logger.d(TAG, "YouTube like of $videoId set to $liked: $result")
+                delay(YOUTUBE_LIKE_GAP_MS)
+            }
+        }
     }
 
     override fun updateSongInLibrary(
@@ -587,6 +607,11 @@ internal class SongRepositoryImpl(
 
     override fun getSongInfo(videoId: String): Flow<SongInfoEntity?> =
         flow {
+            // Nothing is playing yet: asking YouTube and the votes service about "" only earns errors.
+            if (videoId.isBlank()) {
+                emit(null)
+                return@flow
+            }
             runCatching {
                 val id =
                     if (videoId.contains(MERGING_DATA_TYPE.VIDEO)) {

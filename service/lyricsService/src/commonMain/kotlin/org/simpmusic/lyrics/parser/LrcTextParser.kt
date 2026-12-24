@@ -147,12 +147,23 @@ fun parseTtmlLyrics(data: String): Lyrics {
             hasWordTiming = true
             // Build word-by-word content with <MM:SS.mm> timing format for rich sync
             val wordParts = StringBuilder()
-            for (span in spans) {
+            spans.forEachIndexed { index, span ->
                 val spanBegin = parseTtmlTime(span.groupValues[1])
-                val word = span.groupValues[3].trim()
+                val raw = span.groupValues[3]
+                val word = raw.trim()
                 if (word.isNotEmpty()) {
                     val beginFormatted = formatMsToLrc(spanBegin)
-                    wordParts.append("<$beginFormatted>$word ")
+                    wordParts.append("<$beginFormatted>$word")
+                }
+                // A span is often one syllable: "Dracu" and "la" touch. A space belongs only where
+                // the file has one, inside the spans or between them.
+                val next = spans.getOrNull(index + 1)
+                val between = next?.let { innerContent.substring(span.range.last + 1, it.range.first) }.orEmpty()
+                if (raw.lastOrNull()?.isWhitespace() == true ||
+                    next?.groupValues?.get(3)?.firstOrNull()?.isWhitespace() == true ||
+                    between.any { it.isWhitespace() }
+                ) {
+                    wordParts.append(' ')
                 }
             }
             val words = wordParts.toString().trimEnd()

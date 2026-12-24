@@ -3,6 +3,8 @@
     <string name="liked">Liked</string>
     <string name="like">Like</string>
     <string name="radio">Radio</string>
+    <string name="skip_back_15">Back 15 seconds</string>
+    <string name="skip_forward_30">Forward 30 seconds</string>
     <string name="repeat_one">Repeat One</string>
     <string name="repeat_all">Repeat All</string>
     <string name="repeat_off">Repeat Off</string>

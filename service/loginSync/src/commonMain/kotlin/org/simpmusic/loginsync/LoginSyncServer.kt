@@ -99,7 +99,11 @@ class LoginSyncServer(
     ) {
         // A spent session answers nothing: its key has done its one job.
         if (delivered) return call.respond(HttpStatusCode.Gone)
-        if ((call.request.contentLength() ?: 0) > LoginSyncWire.MAX_BODY_BYTES) {
+        // The phone always says how much it sends. A body with no length (chunked) could not be held to
+        // the limit below, so it is refused before any of it is read.
+        val length = call.request.contentLength()
+        if (length == null) return call.respond(HttpStatusCode.LengthRequired)
+        if (length > LoginSyncWire.MAX_BODY_BYTES) {
             return reject(call, kind, HttpStatusCode.PayloadTooLarge, "the sign-ins were larger than ${LoginSyncWire.MAX_BODY_BYTES / 1024 / 1024} MB")
         }
         try {

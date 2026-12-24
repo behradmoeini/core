@@ -25,6 +25,9 @@ interface SongRepository {
 
     fun getDownloadedSongs(): Flow<List<SongEntity>?>
 
+    /** Podcast episodes and audiobook chapters on this device; [getDownloadedSongs] leaves them out. */
+    fun getDownloadedSpokenWord(): Flow<List<SongEntity>>
+
     fun getDownloadingSongs(): Flow<List<SongEntity>?>
 
     fun getPreparingSongs(): Flow<List<SongEntity>>

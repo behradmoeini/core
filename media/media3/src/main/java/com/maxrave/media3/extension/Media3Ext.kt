@@ -160,6 +160,20 @@ fun GenericCommandButton.toCommandButton(context: Context): CommandButton =
                     ),
                 ).build()
         }
+        GenericCommandButton.SkipBack -> {
+            CommandButton
+                .Builder(CommandButton.ICON_SKIP_BACK_15)
+                .setDisplayName(context.getString(R.string.skip_back_15))
+                .setSessionCommand(SessionCommand(MEDIA_CUSTOM_COMMAND.SKIP_BACK, Bundle()))
+                .build()
+        }
+        GenericCommandButton.SkipForward -> {
+            CommandButton
+                .Builder(CommandButton.ICON_SKIP_FORWARD_30)
+                .setDisplayName(context.getString(R.string.skip_forward_30))
+                .setSessionCommand(SessionCommand(MEDIA_CUSTOM_COMMAND.SKIP_FORWARD, Bundle()))
+                .build()
+        }
         is GenericCommandButton.Repeat -> {
             val repeatMode = this.repeatState
             CommandButton

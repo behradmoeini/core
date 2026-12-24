@@ -14,8 +14,11 @@ import com.maxrave.logger.Logger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.Json
 
 private const val TAG = "ImportRepositoryImpl"
@@ -77,12 +80,23 @@ internal class ImportRepositoryImpl(
 
                 var playlistsCreated = 0
                 var skippedEntries = 0
+                val known = localDataSource.observeLocalPlaylists().first().toMutableList()
                 data.playlists.forEach { playlist ->
                     // Dropping ids with no song row is what keeps the foreign key on
                     // pair_song_local_playlist satisfied; positions are then taken from the index
                     // in the filtered list so they stay contiguous from 0.
                     val videoIds = playlist.videoIds.filter { songsById.containsKey(it) }
                     skippedEntries += playlist.videoIds.size - videoIds.size
+                    // The same file imported again brings its playlists up to date. A playlist is the same
+                    // one when it has the name and at least one of the songs; one that is linked to
+                    // YouTube is left alone.
+                    val before =
+                        known.firstOrNull { it.youtubePlaylistId == null && it.title == playlist.title && it.tracks.orEmpty().any(videoIds.toHashSet()::contains) }
+                    if (before != null) {
+                        known.remove(before)
+                        localDataSource.appendToLocalPlaylist(before.id, videoIds)
+                        return@forEach
+                    }
                     val playlistId =
                         localDataSource.insertLocalPlaylistWithTracks(
                             localPlaylist = playlist.toLocalPlaylistEntity(videoIds),
@@ -104,6 +118,36 @@ internal class ImportRepositoryImpl(
                 emit(ImportProgress.Error(throwable.message ?: invalidFileMessage))
             }
         }.flowOn(Dispatchers.IO)
+
+    override suspend fun addToImportedPlaylist(
+        playlistId: Long?,
+        title: String,
+        thumbnail: String?,
+        songs: List<SongEntity>,
+    ): Long? =
+        withContext(Dispatchers.IO) {
+            localDataSource.insertSongs(songs)
+            val videoIds = songs.map { it.videoId }.distinct()
+            val existing = playlistId?.let { localDataSource.getLocalPlaylist(it) }
+            if (existing != null) {
+                localDataSource.appendToLocalPlaylist(existing.id, videoIds)
+                existing.id
+            } else {
+                localDataSource
+                    .insertLocalPlaylistWithTracks(
+                        LocalPlaylistEntity(title = title, thumbnail = thumbnail, tracks = videoIds),
+                        videoIds,
+                    ).takeIf { it != -1L }
+            }
+        }
+
+    override suspend fun likeImportedSongs(songs: List<Pair<SongEntity, LocalDateTime>>) =
+        withContext(Dispatchers.IO) {
+            localDataSource.insertSongs(songs.map { it.first })
+            songs.forEach { (song, likedAt) ->
+                if (localDataSource.getSong(song.videoId)?.liked != true) localDataSource.likeAt(song.videoId, likedAt)
+            }
+        }
 }
 
 /**

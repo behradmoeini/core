@@ -322,10 +322,10 @@ object ITAG {
 object QUALITY {
     val items: Array<CharSequence> =
         arrayOf(
-            "Low - 66kps",
-            "Medium - 129kps",
-            "High Opus - 256kps (YT Premium)",
-            "High AAC - 256kps (YT Premium)",
+            "Low - 66 kbps",
+            "Medium - 129 kbps",
+            "High Opus - 256 kbps (YouTube Premium)",
+            "High AAC - 256 kbps (YouTube Premium)",
         )
 
     /** Parallel to [items]: an index into one is an index into the other, so the order is load-bearing. */
@@ -348,6 +348,11 @@ object QUALITY {
         mapOf(
             // Split into the Opus and AAC families; the plain "High" was always the Opus one.
             "High - 256kps (YT Premium)" to items[2].toString(),
+            // "kps" was a typo for kbps (2026-12).
+            "Low - 66kps" to items[0].toString(),
+            "Medium - 129kps" to items[1].toString(),
+            "High Opus - 256kps (YT Premium)" to items[2].toString(),
+            "High AAC - 256kps (YT Premium)" to items[3].toString(),
         )
 
     /**
@@ -647,6 +652,8 @@ object MEDIA_CUSTOM_COMMAND {
     const val REPEAT = "repeat"
     const val RADIO = "radio"
     const val SHUFFLE = "shuffle"
+    const val SKIP_BACK = "skip_back"
+    const val SKIP_FORWARD = "skip_forward"
 
     // Android Auto (Car App Library): asks the session for its platform token
     const val GET_PLATFORM_TOKEN = "get_platform_token"

@@ -31,6 +31,7 @@ import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
 import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.DelayEffect
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.data.player.EightDDirection
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.GenericCastState
@@ -43,6 +44,7 @@ import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.data.player.ReverbEffect
 import com.maxrave.domain.data.player.ReverbPreset
+import com.maxrave.domain.data.player.SpokenWord
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.toGenericMediaItem
@@ -430,6 +432,7 @@ class JvmMediaPlayerHandlerImpl(
         getSkipSegmentsJob = Job()
         getFormatJob = Job()
         jobWatchtime = Job()
+        backgroundScope.launch { SpokenWord.load(dataStoreManager) }
         // Collected rather than read once like the settings around it: the equalizer is adjusted
         // while music is playing, and a curve that only takes effect after a restart is useless
         // for judging what you just changed.
@@ -793,8 +796,11 @@ class JvmMediaPlayerHandlerImpl(
                                     }
                                 }
                             }
-                            songRepository.updateSongInLibrary(now(), songEntity.videoId).singleOrNull().let {
-                                Logger.d(TAG, "getDataOfNowPlayingState: $it")
+                            // Fork: an episode is not a song, so it does not come up among the recently played ones.
+                            if (!DirectAudio.isDirect(videoId)) {
+                                songRepository.updateSongInLibrary(now(), songEntity.videoId).singleOrNull().let {
+                                    Logger.d(TAG, "getDataOfNowPlayingState: $it")
+                                }
                             }
                             songEntity.copy(thumbnails = thumbUrl)
                         } else {
@@ -1134,6 +1140,10 @@ class JvmMediaPlayerHandlerImpl(
                         ?.liked ?: false
                 Logger.w("Check liked", liked.toString())
                 _controlState.value = _controlState.value.copy(isLiked = liked)
+                if (DirectAudio.isDirect(id)) {
+                    onUpdateNotification.invoke(listOf(GenericCommandButton.SkipBack, GenericCommandButton.SkipForward))
+                    return@launch
+                }
                 onUpdateNotification.invoke(
                     listOf(
                         GenericCommandButton.Like(liked),
@@ -1150,13 +1160,40 @@ class JvmMediaPlayerHandlerImpl(
     private var listenCounted = false
 
     private fun countListen(elapsedMs: Long) {
-        if (listenCounted) return
+        if (listenCounted || SpokenWord.isCurrent.value) return
         heardMs += elapsedMs
         val half = player.duration.takeIf { it > 0L }?.div(2) ?: LISTEN_COUNT_MS
         if (heardMs < minOf(LISTEN_COUNT_MS, half)) return
         val videoId = nowPlayingState.value.songEntity?.videoId ?: return
         listenCounted = true
         coroutineScope.launch { songRepository.updateListenCount(videoId) }
+    }
+
+    // Fork: where the episode or chapter playing now is, as of the last tick, or -1. Kept here because
+    // by the time a change of track is announced the player already answers for the next one.
+    private var spokenPositionMs = -1L
+    private var spokenDurationMs = 0L
+    private var sinceSpokenNoteMs = 0L
+
+    private fun trackSpokenPosition(elapsedMs: Long) {
+        val id = player.currentMediaItem?.mediaId
+        // Two answers for a moment while tracks change: then neither position is trusted.
+        if (!DirectAudio.isDirect(id) || id != nowPlayingState.value.mediaItem.mediaId || !player.isPlaying) return
+        spokenPositionMs = player.currentPosition
+        spokenDurationMs = player.duration
+        sinceSpokenNoteMs += elapsedMs
+        if (sinceSpokenNoteMs >= 5_000L) noteSpokenPosition(save = false)
+    }
+
+    private fun noteSpokenPosition(save: Boolean) {
+        sinceSpokenNoteMs = 0L
+        if (spokenPositionMs < 0L) return
+        SpokenWord.note(nowPlayingState.value.mediaItem.mediaId, spokenPositionMs, spokenDurationMs)
+        if (save) saveSpokenProgress()
+    }
+
+    private fun saveSpokenProgress() {
+        backgroundScope.launch { SpokenWord.save(dataStoreManager) }
     }
 
     // Region: Override functions
@@ -1191,10 +1228,14 @@ class JvmMediaPlayerHandlerImpl(
                     _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(player.currentPosition))
                     updateMacOSElapsedTime()
                     countListen(intervalMs)
+                    trackSpokenPosition(intervalMs)
                     sinceLastPositionSaveMs += intervalMs
-                    if (sinceLastPositionSaveMs >= positionPersistIntervalMs) {
+                    // Fork: every save rewrites the whole settings file, so hours of speech save less often.
+                    val spoken = SpokenWord.isCurrent.value
+                    if (sinceLastPositionSaveMs >= if (spoken) SpokenWord.SAVE_INTERVAL_MS else positionPersistIntervalMs) {
                         sinceLastPositionSaveMs = 0
                         mayBeSaveRecentPosition()
+                        if (spoken) noteSpokenPosition(save = true)
                         // Riding the existing 5s tick instead of adding one: the scrobble point is
                         // half the track or four minutes, so five seconds of granularity is plenty
                         // and the 100ms loop stays as cheap as it was.
@@ -1370,6 +1411,8 @@ class JvmMediaPlayerHandlerImpl(
     override fun toggleRadio() {
         coroutineScope.launch {
             val currentSong = nowPlayingState.value.songEntity ?: return@launch
+            // Fork: YouTube has no radio for a podcast episode.
+            if (DirectAudio.isDirect(currentSong.videoId)) return@launch
             Logger.d(TAG, "toggleRadio: ${currentSong.title}")
             songRepository
                 .getRadioFromEndpoint(
@@ -1444,13 +1487,7 @@ class JvmMediaPlayerHandlerImpl(
                         _sleepTimerState.update {
                             it.copy(isDone = false, timeRemaining = -1)
                         }
-                        // Poll until player duration is available (may be -1 initially)
-                        var duration = player.duration
-                        while (duration <= 0L) {
-                            delay(500)
-                            duration = player.duration
-                        }
-                        val remaining = (duration - player.currentPosition).coerceAtLeast(0L)
+                        val remaining = awaitTailOfCurrentTrack()
                         // Fade over the tail of the track rather than after it, so the song is
                         // already silent by the time it ends. A track with less time left than the
                         // fade gets a shorter one instead of bleeding into whatever plays next.
@@ -1458,7 +1495,6 @@ class JvmMediaPlayerHandlerImpl(
                         // run past the end of the track and pause somewhere inside the next one.
                         val fadeMs = sleepFadeDurationMs.coerceAtMost(remaining)
                         val tailMs = sleepFadeTailMs.coerceAtMost(remaining - fadeMs)
-                        delay(remaining - fadeMs - tailMs)
                         fadeOutForSleep(fadeMs)
                         delay(tailMs)
                         player.pause()
@@ -1501,6 +1537,41 @@ class JvmMediaPlayerHandlerImpl(
                     if (!stoppedPlayback) player.sleepFadeFactor = 1f
                 }
             }
+    }
+
+    /**
+     * Waits until only the fade and its tail are left of what is playing, and returns that rest in
+     * real time. Read again and again rather than worked out once: a pause, a seek, a change of
+     * speed or a skip to another track all move the end.
+     */
+    private suspend fun awaitTailOfCurrentTrack(): Long {
+        val tailLengthMs = sleepFadeDurationMs + sleepFadeTailMs
+        // A crossfade starts the next track before this one is over; the last one is heard out.
+        val wasSuppressed = player.crossfadeSuppressed
+        player.crossfadeSuppressed = true
+        try {
+            var watchedId = player.currentMediaItem?.mediaId
+            var remaining = Long.MAX_VALUE
+            while (true) {
+                val id = player.currentMediaItem?.mediaId
+                if (id != watchedId) {
+                    // Over between two looks (a track jumping its last seconds): stop here and now.
+                    if (remaining <= 1_000L) return 0L
+                    watchedId = id
+                }
+                val duration = player.duration
+                remaining =
+                    if (duration > 0L) {
+                        ((duration - player.currentPosition).coerceAtLeast(0L) / player.playbackParameters.speed.coerceAtLeast(0.1f)).toLong()
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                if (player.isPlaying && remaining <= tailLengthMs) return remaining
+                delay(if (player.isPlaying && remaining < Long.MAX_VALUE) (remaining - tailLengthMs).coerceIn(50L, 500L) else 500L)
+            }
+        } finally {
+            player.crossfadeSuppressed = wasSuppressed
+        }
     }
 
     /**
@@ -2979,6 +3050,8 @@ class JvmMediaPlayerHandlerImpl(
             }
             discordRPC = null
             // Save state first
+            noteSpokenPosition(save = false)
+            if (SpokenWord.isCurrent.value) runBlocking { SpokenWord.save(dataStoreManager) }
             mayBeSaveRecentSong(true)
             // Waited for: the scope is cancelled below, and the process may go with it.
             runBlocking { savePlaybackState(player.shuffleModeEnabled, player.repeatMode) }
@@ -3072,6 +3145,11 @@ class JvmMediaPlayerHandlerImpl(
             PlayerConstants.STATE_ENDED -> {
                 _simpleMediaState.value = SimpleMediaState.Ended
                 Logger.d(TAG, "onPlaybackStateChanged: Ended")
+                nowPlayingState.value.mediaItem.mediaId.takeIf(DirectAudio::isDirect)?.let { id ->
+                    SpokenWord.markFinished(id)
+                    spokenPositionMs = -1L
+                    saveSpokenProgress()
+                }
                 continueWhenMoreArrives("the queue ended")
             }
 
@@ -3097,6 +3175,7 @@ class JvmMediaPlayerHandlerImpl(
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
             stopProgressUpdate()
+            noteSpokenPosition(save = true)
             mayBeSaveRecentSong()
             mayBeSavePlaybackState()
             if (discordRPC?.isRpcRunning() == true) {
@@ -3108,6 +3187,11 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun onSeeked(positionMs: Long) {
+        // Fork: a paused episode moved by hand has no tick to keep the new place.
+        if (spokenPositionMs >= 0L && player.currentMediaItem?.mediaId == nowPlayingState.value.mediaItem.mediaId) {
+            spokenPositionMs = positionMs
+            noteSpokenPosition(save = !player.isPlaying)
+        }
         // Paused, the progress ticker is stopped, so nothing else tells the UI the position moved:
         // every seek bar, clock and lyric line would wait for play to catch up (#2480). Unlike the
         // Android twin there is no Discord refresh here: each seek branch already does it.
@@ -3128,6 +3212,11 @@ class JvmMediaPlayerHandlerImpl(
             mayBeTrackingListeningLocal(lastPlayed, currentState.progress)
         }
         Logger.w(TAG, "Smooth Switching Transition Current Position: ${player.currentPosition}")
+        // Fork: the episode being left keeps its place; the speed follows the kind of audio coming.
+        noteSpokenPosition(save = true)
+        spokenPositionMs = -1L
+        spokenDurationMs = 0L
+        SpokenWord.setCurrent(mediaItem?.mediaId)
         mayBeNormalizeVolume()
         Logger.w(TAG, "REASON onMediaItemTransition: $reason")
         Logger.d(TAG, "Media Item Transition Media Item: ${mediaItem?.metadata?.title}")

@@ -24,6 +24,7 @@ import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.common.QUALITY
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.data.player.LiveStreamRegistry
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
@@ -93,6 +94,8 @@ internal class DownloadUtils(
                 Logger.d("Stream", "Already downloaded $mediaId")
                 return@Factory dataSpec
             }
+            // Fork: an episode is one plain file whose address is in its id; YouTube knows nothing of it.
+            DirectAudio.urlOf(mediaId)?.let { url -> return@Factory dataSpec.withUri(url.toUri()) }
             // Anything short of a full copy must resolve a real URL, and must never hand back
             // the incoming DataSpec: its URI is the bare media id. Skipping the bytes already on
             // disk is not this resolver's job — CacheWriter does that via cache.getCachedLength(),
@@ -229,7 +232,9 @@ internal class DownloadUtils(
             return
         }
         var isVideo = false
-        if (dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.Values.TRUE) {
+        if (!DirectAudio.isDirect(videoId) &&
+            dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.Values.TRUE
+        ) {
             val request =
                 ImageRequest
                     .Builder(context)

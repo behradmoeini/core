@@ -2,6 +2,7 @@ package com.simpmusic.media_jvm.download
 
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.DownloadState
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import com.maxrave.domain.notification.DesktopNotificationManager
@@ -10,15 +11,22 @@ import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.logger.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 private const val TAG = "DownloadUtils"
 
@@ -29,6 +37,8 @@ private const val DOWNLOAD_FINISHED_TITLE = "Download complete"
 private const val DOWNLOAD_FAILED_TITLE = "Download failed"
 private const val ACTIVE_DOWNLOAD_NOTIFICATION_ID = "downloads.active"
 private const val DOWNLOAD_RESULT_NOTIFICATION_ID = "downloads.result"
+private const val MAX_REDIRECTS = 8
+private const val DIRECT_AUDIO_TIMEOUT_MS = 30_000
 
 internal class DownloadUtils(
     private val dataStoreManager: DataStoreManager,
@@ -77,11 +87,15 @@ internal class DownloadUtils(
         val song = songRepository.getSongById(videoId).lastOrNull()
         // Every download path ends here, so this is where a broadcast already known to be live is
         // turned away. One not known yet fails inside YouTube.download, which checks the stream.
-        // Fork: a podcast episode is not a YouTube video, and its long id is no file name either.
-        if (song?.isLive == true || com.maxrave.domain.data.player.DirectAudio.isDirect(videoId)) {
-            Logger.i(TAG, "$videoId is a live stream or a podcast episode, not downloading")
+        if (song?.isLive == true) {
+            Logger.i(TAG, "$videoId is a live stream, not downloading")
             songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
             publishDownloadTask(videoId, null)
+            return
+        }
+        // Fork: a podcast episode is not a YouTube video but one plain file, fetched as it is.
+        DirectAudio.urlOf(videoId)?.let { url ->
+            downloadDirectAudio(videoId, url, title)
             return
         }
         if (song != null) {
@@ -118,6 +132,78 @@ internal class DownloadUtils(
                     }
                 }
         }
+    }
+
+    /** One at a time: an episode is tens of megabytes, and a whole book is dozens of them. */
+    private val directAudioLock = Mutex()
+
+    private suspend fun downloadDirectAudio(
+        id: String,
+        url: String,
+        title: String,
+    ) {
+        if (_downloadTask.value[id] == DownloadState.STATE_DOWNLOADING) return
+        songRepository.updateDownloadState(id, DownloadState.STATE_DOWNLOADING)
+        publishDownloadTask(id, DownloadState.STATE_DOWNLOADING)
+        onDownloadStarted(id, title)
+        val done =
+            directAudioLock.withLock {
+                withContext(Dispatchers.IO) {
+                    val folder = File(getDownloadPath()).apply { mkdirs() }
+                    // Under another name until it is whole, so half a file is never played as an episode.
+                    val part = File(folder, DirectAudio.fileNameOf(id) + ".part")
+                    try {
+                        val connection = openFollowingRedirects(url)
+                        connection.inputStream.use { input ->
+                            part.outputStream().use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    // Taken back meanwhile (removeDownload clears the entry).
+                                    if (_downloadTask.value[id] != DownloadState.STATE_DOWNLOADING) return@withContext null
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    output.write(buffer, 0, read)
+                                }
+                            }
+                        }
+                        val expected = connection.contentLengthLong
+                        if (part.length() == 0L || (expected > 0L && part.length() < expected)) error("incomplete file")
+                        val target = File(folder, DirectAudio.fileNameOf(id))
+                        target.delete()
+                        part.renameTo(target)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Logger.e(TAG, "Episode download failed: ${e.message}")
+                        false
+                    } finally {
+                        part.delete()
+                    }
+                }
+            }
+        val state = if (done == true) DownloadState.STATE_DOWNLOADED else DownloadState.STATE_NOT_DOWNLOADED
+        songRepository.updateDownloadState(id, state)
+        publishDownloadTask(id, state)
+        onDownloadFinished(id, title, succeeded = done == true)
+    }
+
+    /** Podcast hosts redirect from http to https and back, which HttpURLConnection does not follow by itself. */
+    private fun openFollowingRedirects(url: String): HttpURLConnection {
+        var current = URL(url)
+        repeat(MAX_REDIRECTS) {
+            val connection = current.openConnection() as HttpURLConnection
+            connection.connectTimeout = DIRECT_AUDIO_TIMEOUT_MS
+            connection.readTimeout = DIRECT_AUDIO_TIMEOUT_MS
+            connection.instanceFollowRedirects = false
+            val code = connection.responseCode
+            if (code !in 300..399) {
+                if (code !in 200..299) error("HTTP $code")
+                return connection
+            }
+            val location = connection.getHeaderField("Location") ?: error("redirect without an address")
+            connection.disconnect()
+            current = URL(current, location)
+        }
+        error("too many redirects")
     }
 
     // ===== Desktop download notifications =====
@@ -189,6 +275,14 @@ internal class DownloadUtils(
     }
 
     override fun removeDownload(videoId: String) {
+        if (DirectAudio.isDirect(videoId)) {
+            publishDownloadTask(videoId, null)
+            coroutineScope.launch {
+                File(getDownloadPath(), DirectAudio.fileNameOf(videoId)).delete()
+                songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+            }
+            return
+        }
         File(getDownloadPath())
             .listFiles()
             .filter {
@@ -207,6 +301,12 @@ internal class DownloadUtils(
 
     override fun removeAllDownloads() {
         _downloadTask.value = emptyMap()
+        // An episode's file name does not give its id back, so their rows are reset by a list of them.
+        coroutineScope.launch {
+            songRepository.getDownloadedSpokenWord().first().forEach {
+                songRepository.updateDownloadState(it.videoId, DownloadState.STATE_NOT_DOWNLOADED)
+            }
+        }
         File(getDownloadPath()).listFiles().forEach {
             it.delete()
             coroutineScope.launch {

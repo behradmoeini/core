@@ -166,6 +166,15 @@ interface DataStoreManager {
 
     suspend fun setRadioAudioOnly(audioOnly: Boolean)
 
+    /**
+     * Whether the podcasts the listener follows and plays may be sent to the AI provider set in
+     * Settings, which answers with ideas for "For you". Off until they turn it on: the key was given
+     * for lyrics and playlists, not for this.
+     */
+    val podcastAiEnabled: Flow<String>
+
+    suspend fun setPodcastAiEnabled(enabled: Boolean)
+
     val playerVolume: Flow<Float>
 
     suspend fun setPlayerVolume(volume: Float)

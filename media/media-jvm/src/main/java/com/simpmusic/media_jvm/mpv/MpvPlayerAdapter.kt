@@ -5,6 +5,7 @@ import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
 import com.maxrave.domain.data.player.AudioOutputKind
+import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.GenericMediaItem
@@ -15,6 +16,7 @@ import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.automix.TransitionPlanner
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
+import com.maxrave.domain.data.player.SpokenWord
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.player.BassEnvelope
@@ -497,12 +499,15 @@ class MpvPlayerAdapter(
     }
 
     override fun seekBack() {
-        val newPosition = (cachedPosition - 5000).coerceAtLeast(0)
+        val step = if (DirectAudio.isDirect(currentMediaItem?.mediaId)) SpokenWord.SKIP_BACK_MS else 5000L
+        val newPosition = (cachedPosition - step).coerceAtLeast(0)
         seekTo(newPosition)
     }
 
     override fun seekForward() {
-        val newPosition = (cachedPosition + 5000).coerceAtMost(cachedDuration)
+        val step = if (DirectAudio.isDirect(currentMediaItem?.mediaId)) SpokenWord.SKIP_FORWARD_MS else 5000L
+        // An episode still opening has no length yet, which must not read as "seek to 0".
+        val newPosition = (cachedPosition + step).coerceAtMost(cachedDuration.takeIf { it > 0L } ?: Long.MAX_VALUE)
         seekTo(newPosition)
     }
 
@@ -1600,13 +1605,17 @@ class MpvPlayerAdapter(
      */
     private fun loadAndPlayTrackInternal(
         index: Int,
-        startPositionMs: Long,
+        requestedStartMs: Long,
         shouldPlay: Boolean,
     ) {
         if (index !in playlist.indices) return
 
         val mediaItem = playlist[index]
         val videoId = mediaItem.mediaId
+        // Fork: an episode or chapter begins where it was left, however it comes to play: a tap,
+        // Next, or the one before it ending.
+        val spokenStartMs = if (requestedStartMs > 0L) 0L else SpokenWord.startPositionOf(videoId)
+        val startPositionMs = if (requestedStartMs > 0L) requestedStartMs else spokenStartMs
 
         currentLoadJob?.cancel()
 
@@ -1614,6 +1623,11 @@ class MpvPlayerAdapter(
             coroutineScope.launch {
                 try {
                     transitionToState(InternalState.PREPARING)
+                    // Fork: the clock of what played before must not be kept as this episode's place.
+                    if (DirectAudio.isDirect(videoId)) {
+                        cachedPosition = startPositionMs
+                        cachedDuration = 0L
+                    }
 
                     // Notify media item transition (fire-and-forget to avoid
                     // blocking the service thread with runBlocking inside handler)
@@ -1673,6 +1687,7 @@ class MpvPlayerAdapter(
                     if (cachedPrecache != null) {
                         // The precached handle already has the file loaded and held paused;
                         // unpausing is all that is needed (VLC needed an explicit play() here too).
+                        if (spokenStartMs > 0) player.seekTo(spokenStartMs)
                         if (shouldPlay) {
                             player.play()
                         }
@@ -1680,7 +1695,7 @@ class MpvPlayerAdapter(
                     } else {
                         val source = resolvedSource
                         if (source != null) {
-                            player.loadFile(buildPlaybackUrl(source), startPaused = !shouldPlay)
+                            player.loadFile(buildPlaybackUrl(source), startPaused = !shouldPlay, startMs = spokenStartMs)
                         } else {
                             Logger.e(TAG, "resolvedSource is null — should not happen")
                             transitionToState(InternalState.ERROR)
@@ -1688,7 +1703,10 @@ class MpvPlayerAdapter(
                         }
                     }
 
-                    if (startPositionMs > 0) {
+                    if (spokenStartMs > 0 && cachedPrecache == null) {
+                        // The file opens at that point by itself, with nothing of its start heard.
+                        cachedPosition = spokenStartMs
+                    } else if (startPositionMs > 0) {
                         delay(100)
                         player.seekTo(startPositionMs)
                         cachedPosition = startPositionMs
@@ -2030,8 +2048,8 @@ class MpvPlayerAdapter(
 
     /** Podcast and audiobook episodes are spoken word; never overlap them with crossfade. */
     private fun isCurrentOrNextDirectAudio(): Boolean =
-        currentMediaItem?.mediaId?.let(com.maxrave.domain.data.player.DirectAudio::isDirect) == true ||
-            playlist.getOrNull(getNextMediaItemIndex())?.mediaId?.let(com.maxrave.domain.data.player.DirectAudio::isDirect) == true
+        DirectAudio.isDirect(currentMediaItem?.mediaId) ||
+            DirectAudio.isDirect(playlist.getOrNull(getNextMediaItemIndex())?.mediaId)
 
     /**
      * Handle track end
@@ -3389,9 +3407,11 @@ class MpvPlayerAdapter(
         val videoId = mediaItem.mediaId
 
         // Check downloads first
+        val downloadName = if (DirectAudio.isDirect(videoId)) DirectAudio.fileNameOf(videoId) else videoId
         val downloadFiles =
             File(getDownloadPath()).listFiles()?.filter {
-                it.name.contains(videoId)
+                // An unfinished episode download is named .part until it is whole.
+                it.name.contains(downloadName) && !it.name.endsWith(".part")
             }
         if (!downloadFiles.isNullOrEmpty()) {
             val audioFile = downloadFiles.firstOrNull { !it.name.contains(MERGING_DATA_TYPE.VIDEO) }
@@ -3402,7 +3422,7 @@ class MpvPlayerAdapter(
         }
 
         // Fork: an RSS podcast episode is a plain audio file; mpv opens its URL directly.
-        com.maxrave.domain.data.player.DirectAudio.urlOf(videoId)?.let { return PlayableSource(isVideo = false, url = it) }
+        DirectAudio.urlOf(videoId)?.let { return PlayableSource(isVideo = false, url = it) }
 
         // A live broadcast is one HLS playlist carrying audio and video together: there is nothing
         // to merge, and nothing about it is in the format table (see StreamRepositoryImpl).

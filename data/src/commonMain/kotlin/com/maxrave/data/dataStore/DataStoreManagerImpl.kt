@@ -17,6 +17,7 @@ import com.maxrave.domain.data.model.network.ProxyConfiguration
 import com.maxrave.domain.data.player.ReverbPreset
 import com.maxrave.domain.data.player.EightDDirection
 import com.maxrave.domain.data.player.EightDEffect
+import com.maxrave.domain.data.player.SpokenWord
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.AI_PROVIDER_GEMINI
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
@@ -29,10 +30,13 @@ import com.maxrave.domain.manager.DataStoreManager.Values.REPEAT_MODE_OFF
 import com.maxrave.domain.manager.DataStoreManager.Values.REPEAT_ONE
 import com.maxrave.domain.manager.DataStoreManager.Values.SIMPMUSIC
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
+import com.maxrave.domain.utils.httpsUnlessLocal
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
@@ -575,6 +579,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val podcastAiEnabled =
+        settingsDataStore.data.map { preferences ->
+            preferences[PODCAST_AI_ENABLED] ?: FALSE
+        }
+
+    override suspend fun setPodcastAiEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[PODCAST_AI_ENABLED] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
     override val playerVolume: Flow<Float> =
         settingsDataStore.data.map { preferences ->
             preferences[PLAYER_VOLUME] ?: 1.0f
@@ -899,7 +916,7 @@ internal class DataStoreManagerImpl(
 
     // Fallback "" (blank) on purpose: credentials are not hard-coded in source — they come
     // only from the remote config. CommonRepositoryImpl pushes a value into YouTube only when
-    // non-blank, so an empty cache simply leaves TIDAL disabled until the first fetch.
+    // non-blank, so an empty cache simply leaves TIDAL disabled.
     override val tidalClientId: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[TIDAL_CLIENT_ID] ?: ""
@@ -1299,28 +1316,30 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    // Fork: spoken word has a speed and pitch of its own. Both follow what is loaded now, so the
+    // controls set the one being heard and music comes back at the music speed.
     override val playbackSpeed =
-        settingsDataStore.data.map { preferences ->
-            preferences[PLAYBACK_SPEED] ?: 1.0f
-        }
+        combine(settingsDataStore.data, SpokenWord.isCurrent) { preferences, spoken ->
+            preferences[if (spoken) SPOKEN_PLAYBACK_SPEED else PLAYBACK_SPEED] ?: 1.0f
+        }.distinctUntilChanged()
 
     override fun setPlaybackSpeed(speed: Float) {
         runBlocking {
             settingsDataStore.edit { settings ->
-                settings[PLAYBACK_SPEED] = speed
+                settings[if (SpokenWord.isCurrent.value) SPOKEN_PLAYBACK_SPEED else PLAYBACK_SPEED] = speed
             }
         }
     }
 
     override val pitch =
-        settingsDataStore.data.map { preferences ->
-            preferences[PITCH] ?: 0
-        }
+        combine(settingsDataStore.data, SpokenWord.isCurrent) { preferences, spoken ->
+            preferences[if (spoken) SPOKEN_PITCH else PITCH] ?: 0
+        }.distinctUntilChanged()
 
     override fun setPitch(pitch: Int) {
         runBlocking {
             settingsDataStore.edit { settings ->
-                settings[PITCH] = pitch
+                settings[if (SpokenWord.isCurrent.value) SPOKEN_PITCH else PITCH] = pitch
             }
         }
     }
@@ -1411,7 +1430,8 @@ internal class DataStoreManagerImpl(
 
     override val customOpenAIBaseUrl: Flow<String> =
         settingsDataStore.data.map { preferences ->
-            preferences[CUSTOM_OPENAI_BASE_URL] ?: ""
+            // The API key goes to this address: in the clear only as far as the home network.
+            httpsUnlessLocal(preferences[CUSTOM_OPENAI_BASE_URL] ?: "")
         }
 
     override suspend fun setCustomOpenAIBaseUrl(baseUrl: String) {
@@ -1958,6 +1978,7 @@ internal class DataStoreManagerImpl(
         val WATCH_VIDEO_INSTEAD_OF_PLAYING_AUDIO =
             stringPreferencesKey("watch_video_instead_of_playing_audio")
         val RADIO_AUDIO_ONLY = stringPreferencesKey("radio_audio_only")
+        val PODCAST_AI_ENABLED = stringPreferencesKey("podcast_ai_enabled")
         val VIDEO_QUALITY = stringPreferencesKey("video_quality")
         val PLAYER_VOLUME = floatPreferencesKey("player_volume")
         val SPDC = stringPreferencesKey("sp_dc")
@@ -2009,6 +2030,8 @@ internal class DataStoreManagerImpl(
         val UPDATE_CHANNEL = stringPreferencesKey("update_channel")
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val PITCH = intPreferencesKey("pitch")
+        val SPOKEN_PLAYBACK_SPEED = floatPreferencesKey("spoken_playback_speed")
+        val SPOKEN_PITCH = intPreferencesKey("spoken_pitch")
         val OPEN_APP_TIME = intPreferencesKey("open_app_time")
         val DATA_SYNC_ID = stringPreferencesKey("data_sync_id")
         val VISITOR_DATA = stringPreferencesKey("visitor_data")

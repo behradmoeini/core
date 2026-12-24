@@ -128,7 +128,7 @@ interface DatabaseDao {
             val fetched =
                 getDownloadedPlaylists(
                     limit = 100,
-                    offset = shouldContinue.second,
+                    offset = shouldContinuePlaylist.second,
                 )
             a.addAll(
                 fetched,
@@ -195,7 +195,7 @@ interface DatabaseDao {
             val fetched =
                 getDownloadingPlaylists(
                     limit = 100,
-                    offset = shouldContinue.second,
+                    offset = shouldContinuePlaylist.second,
                 )
             a.addAll(
                 fetched,
@@ -225,7 +225,9 @@ interface DatabaseDao {
     suspend fun insertSearchHistory(searchHistory: SearchHistory): Long
 
     // Song
-    @Query("SELECT * FROM song ORDER BY inLibrary DESC LIMIT :limit OFFSET 0")
+    // Fork: 'podcast:' rows are episodes and audiobook chapters. They need a row (saved queue,
+    // download state) but are not music, so the music lists leave them out.
+    @Query("SELECT * FROM song WHERE videoId NOT LIKE 'podcast:%' ORDER BY inLibrary DESC LIMIT :limit OFFSET 0")
     suspend fun getAllSongs(limit: Int): List<SongEntity>
 
     @Query("SELECT * FROM song WHERE liked = 1 ORDER BY favoriteAt DESC LIMIT :limit OFFSET :offset")
@@ -393,7 +395,7 @@ interface DatabaseDao {
     @Query("UPDATE song SET resultType = NULL WHERE videoId = :videoId AND resultType = '$LIVE_RESULT_TYPE'")
     suspend fun unmarkSongLive(videoId: String): Int
 
-    @Query("SELECT * FROM song WHERE totalPlayTime > 1 ORDER BY totalPlayTime DESC LIMIT 50")
+    @Query("SELECT * FROM song WHERE totalPlayTime > 1 AND videoId NOT LIKE 'podcast:%' ORDER BY totalPlayTime DESC LIMIT 50")
     fun getMostPlayedSongs(): Flow<List<SongEntity>>
 
     // Your library cards: a count and the newest artwork per collection, as Flows so a like, a
@@ -404,10 +406,13 @@ interface DatabaseDao {
     @Query("SELECT thumbnails FROM song WHERE liked = 1 AND thumbnails IS NOT NULL ORDER BY favoriteAt DESC LIMIT :limit")
     fun getLikedSongThumbnails(limit: Int): Flow<List<String?>>
 
-    @Query("SELECT COUNT(*) FROM song WHERE downloadState = 3")
+    @Query("SELECT COUNT(*) FROM song WHERE downloadState = 3 AND videoId NOT LIKE 'podcast:%'")
     fun countDownloadedSongs(): Flow<Int>
 
-    @Query("SELECT thumbnails FROM song WHERE downloadState = 3 AND thumbnails IS NOT NULL ORDER BY downloadedAt DESC LIMIT :limit")
+    @Query(
+        "SELECT thumbnails FROM song WHERE downloadState = 3 AND thumbnails IS NOT NULL AND videoId NOT LIKE 'podcast:%' " +
+            "ORDER BY downloadedAt DESC LIMIT :limit",
+    )
     fun getDownloadedSongThumbnails(limit: Int): Flow<List<String?>>
 
     @Query("SELECT COUNT(*) FROM artist WHERE followed = 1")
@@ -448,11 +453,15 @@ interface DatabaseDao {
         videoId: String,
     )
 
-    @Query("SELECT * FROM song WHERE downloadState = 3 LIMIT :limit OFFSET :offset")
+    @Query("SELECT * FROM song WHERE downloadState = 3 AND videoId NOT LIKE 'podcast:%' LIMIT :limit OFFSET :offset")
     suspend fun getDownloadedSongs(
         limit: Int,
         offset: Int,
     ): List<SongEntity>
+
+    /** Podcast episodes and audiobook chapters on this device, newest download first. */
+    @Query("SELECT * FROM song WHERE downloadState = 3 AND videoId LIKE 'podcast:%' ORDER BY downloadedAt DESC")
+    fun getDownloadedSpokenWord(): Flow<List<SongEntity>>
 
     @Query("SELECT * FROM song WHERE downloadState = 1 OR downloadState = 2 LIMIT :limit OFFSET :offset")
     suspend fun getDownloadingSongs(
@@ -687,6 +696,54 @@ interface DatabaseDao {
         }
         return playlistId
     }
+
+    /**
+     * Adds to the end of playlist [playlistId] the songs of [videoIds] it does not hold yet, in their
+     * order, in one transaction. Every id must already have a `song` row.
+     *
+     * @return the ids that were added.
+     */
+    @Transaction
+    suspend fun appendToLocalPlaylist(
+        playlistId: Long,
+        videoIds: List<String>,
+    ): List<String> {
+        val rows = getAllPlaylistPairSongByPosition(playlistId)
+        val held = rows.mapTo(HashSet()) { it.songId }
+        val added = videoIds.distinct().filterNot { it in held }
+        if (added.isEmpty()) return added
+        val first = (rows.maxOfOrNull { it.position } ?: -1) + 1
+        val addedAt = now()
+        added.forEachIndexed { index, videoId ->
+            insertPairSongLocalPlaylist(
+                PairSongLocalPlaylist(
+                    playlistId = playlistId,
+                    songId = videoId,
+                    position = first + index,
+                    inPlaylist = addedAt,
+                ),
+            )
+        }
+        updateLocalPlaylistTracks(rows.map { it.songId } + added, playlistId)
+        return added
+    }
+
+    /* Your library, live: each list comes again by itself when one of its rows changes. */
+
+    @Query("SELECT * FROM local_playlist ORDER BY inLibrary DESC")
+    fun observeLocalPlaylists(): Flow<List<LocalPlaylistEntity>>
+
+    @Query("SELECT * FROM playlist WHERE liked = 1 OR downloadState = 3")
+    fun observeSavedPlaylists(): Flow<List<PlaylistEntity>>
+
+    @Query("SELECT * FROM album WHERE liked = 1 OR downloadState = 3")
+    fun observeSavedAlbums(): Flow<List<AlbumEntity>>
+
+    @Query("SELECT * FROM artist WHERE followed = 1")
+    fun observeFollowedArtists(): Flow<List<ArtistEntity>>
+
+    @Query("SELECT * FROM podcast_table WHERE isFavorite = 1")
+    fun observeFavoritePodcasts(): Flow<List<PodcastsEntity>>
 
     @Query("DELETE FROM local_playlist WHERE id = :id")
     suspend fun deleteLocalPlaylist(id: Long)
