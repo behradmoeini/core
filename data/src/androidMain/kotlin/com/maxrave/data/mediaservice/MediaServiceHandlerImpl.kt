@@ -1,12 +1,35 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.mediaservice
 
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.ActivityManager.RunningAppProcessInfo
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.LoudnessEnhancer
+import android.os.Build
 import com.maxrave.common.ASC
 import com.maxrave.common.CUSTOM_ORDER
 import com.maxrave.common.Config.ALBUM_CLICK
@@ -25,14 +48,13 @@ import com.maxrave.common.SPONSOR_BLOCK_SKIP_MARGIN_MS
 import com.maxrave.common.SponsorBlockType
 import com.maxrave.common.TITLE
 import com.maxrave.data.db.Converters
-import com.maxrave.data.lastfm.LastfmScrobbler
+import com.maxrave.data.scrobble.Scrobbler
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.mediaService.SponsorSkipSegments
 import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
-import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.DelayEffect
 import com.maxrave.domain.data.player.DirectAudio
 import com.maxrave.domain.data.player.EightDDirection
@@ -72,7 +94,9 @@ import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.DiscordRepository
+import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
+import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.FilterState
@@ -122,9 +146,9 @@ import kotlinx.serialization.json.Json
 import org.koin.mp.KoinPlatform.getKoin
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.pow
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.domain.data.entities.DownloadState
 
 private val TAG = "Media3ServiceHandlerImpl"
 
@@ -135,6 +159,8 @@ internal class MediaServiceHandlerImpl(
     private val localPlaylistRepository: LocalPlaylistRepository,
     private val analyticsRepository: AnalyticsRepository,
     private val discordRepository: DiscordRepository,
+    playbackPositionRepository: PlaybackPositionRepository,
+    private val equalizerRepository: EqualizerRepository,
     private val coroutineScope: CoroutineScope,
 ) : MediaPlayerHandler,
     MediaPlayerListener {
@@ -150,7 +176,8 @@ internal class MediaServiceHandlerImpl(
      * threading it through [createMediaServiceHandler] would mean changing that expect signature
      * and all three actuals for one dependency.
      */
-    private val lastfmScrobbler = LastfmScrobbler(dataStoreManager)
+    // Once a play counts as listened, the song's audio analysis goes to the lyrics server too.
+    private val scrobbler = Scrobbler(dataStoreManager) { videoId -> songRepository.contributeAudioAnalysis(videoId) }
     override var onUpdateNotification: (List<GenericCommandButton>) -> Unit = {}
     override var showToast: (ToastType) -> Unit = {}
     override var pushPlayerError: (PlayerError) -> Unit = {}
@@ -205,8 +232,32 @@ internal class MediaServiceHandlerImpl(
     private val _nowPlayingState = MutableStateFlow<NowPlayingTrackState>(NowPlayingTrackState.initial())
     override val nowPlayingState: StateFlow<NowPlayingTrackState> = _nowPlayingState.asStateFlow()
 
-    private val _sleepTimerState = MutableStateFlow<SleepTimerState>(SleepTimerState(false, 0))
-    override val sleepTimerState: StateFlow<SleepTimerState> = _sleepTimerState.asStateFlow()
+    private val sleepTimer =
+        SleepTimer(player, coroutineScope) {
+            val data = queueData.value.data
+            val index = currentOrderIndex()
+            // A queue still waiting for its next page has tracks to come, whatever its list ends with now.
+            data.continuation.isNullOrEmpty() && index >= 0 && index == data.listTracks.lastIndex
+        }
+    override val sleepTimerState: StateFlow<SleepTimerState> = sleepTimer.state
+
+    private val dislikedSongs = DislikedSongs(player)
+    private val pauseWhenMuted = PauseWhenMuted(player)
+    private val longTrackResume = LongTrackResume(player, playbackPositionRepository)
+    private val heardTrack = HeardTrack(player)
+
+    /**
+     * Reads the device's media volume on every volume or mute broadcast. Not Settings.System: AudioService
+     * writes a stream's level there half a second late and never writes its mute, which it only broadcasts.
+     */
+    private val deviceVolumeReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context,
+                intent: Intent,
+            ) = readDeviceVolume()
+        }
+    private var deviceVolumeReceiverRegistered = false
 
     // SponsorBlock skip segments
     private val _skipSegments: MutableStateFlow<List<SponsorSkipSegments>?> = MutableStateFlow<List<SponsorSkipSegments>?>(null)
@@ -244,24 +295,6 @@ internal class MediaServiceHandlerImpl(
     private var watchTimeList: ArrayList<Float> = arrayListOf()
 
     private var volumeNormalizationJob: Job? = null
-
-    private var sleepTimerJob: Job? = null
-
-    /** How long the sleep timer spends ramping the volume down before it stops playback. */
-    private val sleepFadeDurationMs = 5_000L
-
-    /** Steps in that ramp — 50, matching the crossfade ramp, so 100ms per step at 5 seconds. */
-    private val sleepFadeSteps = 50
-
-    /**
-     * Silence held after the ramp before playback is actually stopped.
-     *
-     * The gain is applied in the audio pipeline, ahead of the sink, so it reaches the speaker one
-     * buffer late — AudioTrack alone holds 250–750 ms. Pausing the moment the ramp hits zero would
-     * therefore cut while the audible level is still around -12 dBFS, which is exactly the abrupt
-     * stop this feature exists to remove. Sized above the largest buffer media3 will allocate.
-     */
-    private val sleepFadeTailMs = 800L
 
     private var getSkipSegmentsJob: Job? = null
 
@@ -343,9 +376,9 @@ internal class MediaServiceHandlerImpl(
     //
     init {
         player.addListener(this)
+        observeOfflineOnly()
         progressJob = Job()
         bufferedJob = Job()
-        sleepTimerJob = Job()
         volumeNormalizationJob = Job()
         updateNotificationJob = Job()
         toggleLikeJob = Job()
@@ -363,20 +396,13 @@ internal class MediaServiceHandlerImpl(
             combine(
                 dataStoreManager.equalizerType,
                 dataStoreManager.equalizerEnabled,
-                dataStoreManager.equalizerBands,
-                dataStoreManager.equalizerPreamp,
-            ) { type, enabled, bands, preamp -> Triple(enabled == TRUE && type != DataStoreManager.EQUALIZER_TYPE_SYSTEM, bands, preamp) }
-                .distinctUntilChanged()
-                .collect { (enabled, bands, preamp) ->
-                    // Switched off sends a flat curve rather than skipping the call: the filter
-                    // has to actually come out of the audio chain, and the stored bands are left
-                    // alone so switching back on returns to the user's own shape.
-                    player.setEqualizer(
-                        bandsDb =
-                            if (enabled) bands.split(",").mapNotNull { it.trim().toFloatOrNull() } else emptyList(),
-                        preampDb = if (enabled) preamp else 0f,
-                    )
-                }
+                equalizerRepository.settings,
+            ) { type, enabled, equalizer ->
+                // Switched off sends a flat curve rather than skipping the call: the filter
+                // has to actually come out of the audio chain, and the stored bands are left
+                // alone so switching back on returns to the user's own shape.
+                if (enabled == TRUE && type != DataStoreManager.EQUALIZER_TYPE_SYSTEM) equalizer.bandsDb to equalizer.preampDb else emptyList<Float>() to 0f
+            }.distinctUntilChanged().collect { (bands, preamp) -> player.setEqualizer(bandsDb = bands, preampDb = preamp) }
         }
         // Switching while music plays must hand over at once, or both equalizers run together: the
         // adapter only asks to open or close when the player's own state changes, not the setting.
@@ -429,7 +455,7 @@ internal class MediaServiceHandlerImpl(
                         null
                     }
                 }
-            combine(delayEffects, reverbEffects) { echo, room -> AudioEffects(delay = echo, reverb = room) }
+            combine(delayEffects, reverbEffects, dataStoreManager.toneEffects()) { echo, room, tone -> tone.copy(delay = echo, reverb = room) }
                 .distinctUntilChanged()
                 .collect { effects -> player.setAudioEffects(effects) }
         }
@@ -446,6 +472,9 @@ internal class MediaServiceHandlerImpl(
                 }
             }.distinctUntilChanged().collect { player.setEightD(it) }
         }
+        backgroundScope.launch { dataStoreManager.skipDislikedSongs.collect { dislikedSongs.enabled = it } }
+        backgroundScope.launch { dataStoreManager.resumeLongTracks.collect { longTrackResume.enabled = it } }
+        coroutineScope.launch { dataStoreManager.pauseWhenMuted.collect { watchDeviceVolume(it) } }
         _nowPlaying.value = player.currentMediaItem
         coroutineScope.launch {
             dataStoreManager.normalizeVolume
@@ -720,10 +749,12 @@ internal class MediaServiceHandlerImpl(
                                     ),
                             )
                         }
+                        // Genres for Analytics and the Info sheet, asked once per song (database 34).
+                        songRepository.requestGenres(songEntity.videoId, songEntity.genres)
                         updateDiscordRpc(songEntity)
                         // Launched separately: "now playing" is a network round trip, and this job
                         // still has the rest of the track state to publish.
-                        coroutineScope.launch { lastfmScrobbler.onTrackStarted(songEntity) }
+                        coroutineScope.launch { scrobbler.onTrackStarted(songEntity) }
                     } else {
                         _controlState.update { it.copy(isLiked = false) }
                         var thumbUrl =
@@ -747,10 +778,12 @@ internal class MediaServiceHandlerImpl(
                                 songEntity = songEntity,
                             )
                         }
+                        // A row just inserted has never been asked for its genres.
+                        songRepository.requestGenres(songEntity.videoId, null)
                         updateDiscordRpc(songEntity)
                         // Launched separately: "now playing" is a network round trip, and this job
                         // still has the rest of the track state to publish.
-                        coroutineScope.launch { lastfmScrobbler.onTrackStarted(songEntity) }
+                        coroutineScope.launch { scrobbler.onTrackStarted(songEntity) }
                     }
                 }
                 songEntityJob?.cancel()
@@ -766,6 +799,16 @@ internal class MediaServiceHandlerImpl(
                                 } else {
                                     player.stop()
                                 }
+                                return@collectLatest
+                            }
+                            if (AppNetwork.current.offlineOnly && songEntity.downloadState != DownloadState.STATE_DOWNLOADED) {
+                                passOverNotDownloaded(songEntity.videoId)
+                                return@collectLatest
+                            }
+                            passedOver = null
+                            passOverStreak = 0
+                            if (dislikedSongs.shouldLeave(songEntity, queueData.value.data.listTracks.size)) {
+                                leaveDislikedSong(songEntity)
                                 return@collectLatest
                             }
                             _nowPlayingState.update {
@@ -1145,6 +1188,8 @@ internal class MediaServiceHandlerImpl(
                     // position, SponsorBlock and the listen count need it.
                     val intervalMs = if (AppOnScreen.onScreen.value) tickIntervalMs else OFF_SCREEN_TICK_MS
                     delay(intervalMs)
+                    longTrackResume.onTick()
+                    heardTrack.onTick()
                     _simpleMediaState.value = SimpleMediaState.Progress(player.currentPosition)
                     countListen(intervalMs)
                     trackSpokenPosition(intervalMs)
@@ -1155,10 +1200,11 @@ internal class MediaServiceHandlerImpl(
                         sinceLastPositionSaveMs = 0
                         mayBeSaveRecentPosition()
                         if (spoken) noteSpokenPosition(save = true)
+                        if (player.isPlaying) saveLongTrackPosition()
                         // Riding the existing 5s tick instead of adding one: the scrobble point is
                         // half the track or four minutes, so five seconds of granularity is plenty
                         // and the 100ms loop stays as cheap as it was.
-                        lastfmScrobbler.onProgress(player.currentPosition)
+                        scrobbler.onProgress(player.currentPosition, player.isPlaying)
                     }
                 }
             }
@@ -1220,6 +1266,7 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.Next -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 if (player.hasNextMediaItem()) {
                     player.seekToNext()
@@ -1230,11 +1277,13 @@ internal class MediaServiceHandlerImpl(
             }
 
             PlayerEvent.Previous -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPreviousMediaItem()
             }
@@ -1371,128 +1420,101 @@ internal class MediaServiceHandlerImpl(
         _queueData.value = QueueData()
     }
 
-    override fun sleepStart(minutes: Int) {
-        sleepTimerJob?.cancel()
-        sleepTimerJob =
-            coroutineScope.launch(Dispatchers.Main) {
-                var stoppedPlayback = false
-                try {
-                    if (minutes == Int.MAX_VALUE) {
-                        // "End of current song" mode: use sentinel -1 to indicate this special state
-                        _sleepTimerState.update {
-                            it.copy(isDone = false, timeRemaining = -1)
-                        }
-                        val remaining = awaitTailOfCurrentTrack()
-                        // Fade over the tail of the track rather than after it, so the song is
-                        // already silent by the time it ends. A track with less time left than the
-                        // fade gets a shorter one instead of bleeding into whatever plays next.
-                        // Fade and tail together must fit inside what is left, or the timer would
-                        // run past the end of the track and pause somewhere inside the next one.
-                        val fadeMs = sleepFadeDurationMs.coerceAtMost(remaining)
-                        val tailMs = sleepFadeTailMs.coerceAtMost(remaining - fadeMs)
-                        fadeOutForSleep(fadeMs)
-                        delay(tailMs)
-                        player.pause()
-                        stoppedPlayback = true
-                        _sleepTimerState.update {
-                            it.copy(isDone = true, timeRemaining = 0)
-                        }
-                    } else {
-                        _sleepTimerState.update {
-                            it.copy(isDone = false, timeRemaining = minutes)
-                        }
-                        var count = minutes
-                        while (count > 0) {
-                            // The fade belongs inside the final minute, so shorten that wait by its length.
-                            val isFinalMinute = count == 1
-                            delay(
-                                if (isFinalMinute) 60 * 1000L - sleepFadeDurationMs - sleepFadeTailMs else 60 * 1000L,
-                            )
-                            if (isFinalMinute) {
-                                fadeOutForSleep(sleepFadeDurationMs)
-                                delay(sleepFadeTailMs)
-                            }
-                            count--
-                            _sleepTimerState.update {
-                                it.copy(isDone = false, timeRemaining = count)
-                            }
-                        }
-                        player.pause()
-                        stoppedPlayback = true
-                        _sleepTimerState.update {
-                            it.copy(isDone = true, timeRemaining = 0)
-                        }
-                    }
-                } finally {
-                    // Only the cancelled path clears the attenuation here — sleepStop(), or the
-                    // scope going away mid-fade. When the timer runs to completion the adapter
-                    // clears it instead, from inside the pause it queued, because pause() is
-                    // asynchronous and this coroutine cannot tell when playback actually stopped.
-                    // Restoring it from here would lift the volume back over the last of the audio.
-                    if (!stoppedPlayback) player.sleepFadeFactor = 1f
-                }
-            }
-    }
+    override fun sleepStart(minutes: Int) = sleepTimer.start(minutes)
 
-    /**
-     * Waits until only the fade and its tail are left of what is playing, and returns that rest in
-     * real time. Read again and again rather than worked out once: a pause, a seek, a change of
-     * speed or a skip to another track all move the end.
-     */
-    private suspend fun awaitTailOfCurrentTrack(): Long {
-        val tailLengthMs = sleepFadeDurationMs + sleepFadeTailMs
-        // A crossfade starts the next track before this one is over; the last one is heard out.
-        val wasSuppressed = player.crossfadeSuppressed
-        player.crossfadeSuppressed = true
-        try {
-            var watchedId = player.currentMediaItem?.mediaId
-            var remaining = Long.MAX_VALUE
-            while (true) {
-                val id = player.currentMediaItem?.mediaId
-                if (id != watchedId) {
-                    // Over between two looks (a track jumping its last seconds): stop here and now.
-                    if (remaining <= 1_000L) return 0L
-                    watchedId = id
-                }
-                val duration = player.duration
-                remaining =
-                    if (duration > 0L) {
-                        ((duration - player.currentPosition).coerceAtLeast(0L) / player.playbackParameters.speed.coerceAtLeast(0.1f)).toLong()
-                    } else {
-                        Long.MAX_VALUE
-                    }
-                if (player.isPlaying && remaining <= tailLengthMs) return remaining
-                delay(if (player.isPlaying && remaining < Long.MAX_VALUE) (remaining - tailLengthMs).coerceIn(50L, 500L) else 500L)
-            }
-        } finally {
-            player.crossfadeSuppressed = wasSuppressed
-        }
-    }
+    override fun sleepAfterSongs(count: Int) = sleepTimer.startAfterSongs(count)
 
-    /**
-     * Ramps [player]'s sleep-fade attenuation down to silence over [durationMs].
-     *
-     * Uses the same equal-power (cosine) curve as the crossfade ramp: loudness is perceived
-     * logarithmically, so a linear ramp sounds like it drops away early and then lingers near the
-     * bottom. Leaves the factor at zero: the caller holds that silence for [sleepFadeTailMs] so the
-     * attenuated audio can drain through the sink, and only restores the factor after pausing.
-     */
-    private suspend fun fadeOutForSleep(durationMs: Long) {
-        if (durationMs <= 0L) return
-        // Fewer steps than the nominal 50 for a very short fade, so the ramp cannot outlast the
-        // budget it was given: 50 steps at the 1ms floor would take 50ms regardless of duration.
-        val steps = sleepFadeSteps.toLong().coerceAtMost(durationMs).toInt()
-        val delayPerStep = (durationMs / steps).coerceAtLeast(1L)
-        for (step in 1..steps) {
-            val progress = step.toFloat() / steps
-            player.sleepFadeFactor = cos(progress * PI / 2).toFloat()
-            delay(delayPerStep)
-        }
-    }
+    override fun sleepAtQueueEnd() = sleepTimer.startAtQueueEnd()
 
     override fun sleepStop() {
-        sleepTimerJob?.cancel()
-        _sleepTimerState.value = SleepTimerState(false, 0)
+        sleepTimer.stop()
+        // "End of queue" holds back the radio Endless queue adds near the end: fetch it now.
+        keepQueueAhead()
+    }
+
+    override fun onSongChosen(videoId: String) = dislikedSongs.onChosen(videoId)
+
+    override fun onSongDisliked(videoId: String) = dislikedSongs.onDisliked(videoId)
+
+    private fun watchDeviceVolume(watch: Boolean) {
+        stopWatchingDeviceVolume()
+        pauseWhenMuted.enabled = watch
+        if (watch) {
+            // Both are hidden in AudioManager and protected: only AudioService, in the system process, sends them.
+            // Exported is what the docs ask for system broadcasts, and no other app can send these.
+            val filter =
+                IntentFilter().apply {
+                    addAction("android.media.VOLUME_CHANGED_ACTION")
+                    addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
+                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(deviceVolumeReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(deviceVolumeReceiver, filter)
+            }
+            deviceVolumeReceiverRegistered = true
+            readDeviceVolume()
+        }
+    }
+
+    private fun stopWatchingDeviceVolume() {
+        if (!deviceVolumeReceiverRegistered) return
+        deviceVolumeReceiverRegistered = false
+        context.unregisterReceiver(deviceVolumeReceiver)
+    }
+
+    private fun readDeviceVolume() {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        pauseWhenMuted.onVolume(
+            muted =
+                audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == 0 ||
+                    audioManager.isStreamMute(AudioManager.STREAM_MUSIC),
+            isRemote = castState.value.isRemote,
+        )
+    }
+
+    /** A different track started, however it came. Called before [nowPlayingState] turns to it. */
+    private fun onAnotherTrack(mediaItem: GenericMediaItem) {
+        val videoId = mediaItem.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        val position = currentOrderIndex()
+        sleepTimer.onTrackChanged()
+        dislikedSongs.onTrackChanged(
+            previousVideoId =
+                nowPlayingState.value.mediaItem.mediaId
+                    .removePrefix(MERGING_DATA_TYPE.VIDEO),
+            videoId = videoId,
+            following =
+                queueData.value.data.listTracks
+                    .getOrNull(position + 1),
+            position = position,
+        )
+        // The queue saved at the last exit goes back to its own position.
+        if (!restoreQueueMutex.isLocked) longTrackResume.onTrackStarted(videoId, backgroundScope)
+    }
+
+    /** Moves on from a disliked song that came up by itself. It does not count as one of the sleep timer's songs. */
+    private fun leaveDislikedSong(song: SongEntity) {
+        Logger.i(TAG, "Disliked on YouTube, moving on: ${song.videoId}")
+        if (player.hasNextMediaItem()) {
+            sleepTimer.onTrackSkippedByApp()
+            resetCrossfade()
+            player.seekToNext()
+        } else {
+            player.pause()
+        }
+    }
+
+    /** Where the playing podcast or long track is, for "Resume podcasts and long tracks". */
+    private fun saveLongTrackPosition() {
+        val state = nowPlayingState.value
+        val song = state.songEntity ?: return
+        // Fork: an episode or audiobook part keeps its place in SpokenWord; saved here too it would be sought twice.
+        if (DirectAudio.isDirect(song.videoId)) return
+        // For a moment after a track change the row is still the previous track's.
+        if (state.mediaItem.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO) != song.videoId) return
+        val position = (simpleMediaState.value as? SimpleMediaState.Progress)?.progress ?: return
+        longTrackResume.save(song, position, backgroundScope)
     }
 
     override fun removeMediaItem(position: Int) {
@@ -1539,6 +1561,12 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun playMediaItemInMediaSource(index: Int) {
+        scrobbler.onSkipped()
+        dislikedSongs.onChosen(
+            queueData.value.data.listTracks
+                .getOrNull(index)
+                ?.videoId,
+        )
         val i = if (player.shuffleModeEnabled) player.getUnshuffledIndex(index) else index
         player.seekTo(i, 0)
         player.prepare()
@@ -1645,9 +1673,13 @@ internal class MediaServiceHandlerImpl(
         // Local: LC-PlaylistID
         // Fork: a queue with no playlist id (one song, a mix, a list built on the device) still has
         // an end that endless queue must carry on from, so a missing id no longer stops it here.
+        // A list the app builds itself (Your top tracks, Favorites, Downloaded, Most played…) has no id:
+        // it has no next page, but Endless queue still carries it on with the radio of its last track.
         val playlistId = _queueData.value.data.playlistId
         Logger.w("Check loadMore", playlistId.toString())
         val continuation = _queueData.value.data.continuation
+        // Downloaded music only: nothing more can come from YouTube. A local playlist still pages from the database.
+        if (AppNetwork.current.offlineOnly && !(continuation != null && playlistId?.startsWith(LOCAL_PLAYLIST_ID) == true)) return
         Logger.w("Check loadMore", continuation.toString())
         if (continuation != null && playlistId != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
@@ -1861,7 +1893,12 @@ internal class MediaServiceHandlerImpl(
                                             ),
                                     )
                                 }
-                                if (dataStoreManager.endlessQueue.first() == TRUE) {
+                                if (sleepTimerState.value.atQueueEnd) {
+                                    // The sleep timer stops at the end of the list, so no radio after it.
+                                    _queueData.update {
+                                        it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED)
+                                    }
+                                } else if (dataStoreManager.endlessQueue.first() == TRUE) {
                                     Logger.w(TAG, "loadMore: Endless Queue")
                                     val lastTrack =
                                         queueData.value.data.listTracks
@@ -1896,7 +1933,11 @@ internal class MediaServiceHandlerImpl(
                         }
                 }
             }
-        } else if (playlistId == REPLAY_MIX_PLAYLIST_ID || endlessQueueOn()) {
+        } else if (
+            // The sleep timer stops at the end of the list, so no radio after it.
+            !sleepTimerState.value.atQueueEnd &&
+            (playlistId == REPLAY_MIX_PLAYLIST_ID || endlessQueueOn())
+        ) {
             // Replay Mix is a radio: once its list runs out it goes on with the radio of its last
             // track, whether or not Endless queue is on.
             val lastTrack =
@@ -1954,6 +1995,8 @@ internal class MediaServiceHandlerImpl(
     override fun getRelated(videoId: String) {
         // Fork: a podcast episode has no YouTube radio.
         if (com.maxrave.domain.data.player.DirectAudio.isDirect(videoId)) return
+        // Downloaded music only: a radio comes from YouTube, so a song picked on its own plays alone.
+        if (AppNetwork.current.offlineOnly) return
         if (relatedInFlight.get() == videoId) {
             Logger.d("Radio", "Related songs already being fetched for $videoId, skipping the repeat request")
             return
@@ -2656,6 +2699,7 @@ internal class MediaServiceHandlerImpl(
         type: String,
         index: Int?,
     ) {
+        scrobbler.onSkipped()
         val track =
             when (anyTrack) {
                 is Track -> anyTrack
@@ -2666,10 +2710,20 @@ internal class MediaServiceHandlerImpl(
             showToast(ToastType.ExplicitContent)
             return
         }
+        // Downloaded music only: a song picked on its own plays only if it is downloaded. A playlist or
+        // album still loads, and its tracks that are not downloaded are passed over as they come up.
+        if (AppNetwork.current.offlineOnly &&
+            type in setOf(SONG_CLICK, VIDEO_CLICK, SHARE) &&
+            songRepository.getSongById(track.videoId).first()?.downloadState != DownloadState.STATE_DOWNLOADED
+        ) {
+            showToast(ToastType.NotDownloaded)
+            return
+        }
         songRepository.insertSong(track.toSongEntity()).singleOrNull()?.let {
             Logger.d(TAG, "Inserted song: ${track.title}")
         }
         clearMediaItems()
+        dislikedSongs.onChosen(track.videoId)
         addMediaItem(track.toGenericMediaItem(), playWhenReady = type != RECOVER_TRACK_QUEUE)
         track.durationSeconds?.let {
             songRepository.updateDurationSeconds(it, track.videoId)
@@ -2985,6 +3039,8 @@ internal class MediaServiceHandlerImpl(
                     continuation = source?.continuation,
                 ),
             )
+            // The listener was on this track when the app closed, so a dislike does not move it on now.
+            dislikedSongs.onChosen(currentPlayingTrack.videoId)
             // Playing is the whole difference: the track starts loading (and so reaches
             // BUFFERING) right here, before the queue behind it. The flag is re-read at each use
             // because a resumption request can arrive while the reads above are still running.
@@ -3043,6 +3099,7 @@ internal class MediaServiceHandlerImpl(
 
             // Stop and release player
             player.removeListener(this)
+            stopWatchingDeviceVolume()
 
             // Release audio effects
             try {
@@ -3065,8 +3122,7 @@ internal class MediaServiceHandlerImpl(
             progressJob = null
             bufferedJob?.cancel()
             bufferedJob = null
-            sleepTimerJob?.cancel()
-            sleepTimerJob = null
+            sleepTimer.stop()
             volumeNormalizationJob?.cancel()
             volumeNormalizationJob = null
             toggleLikeJob?.cancel()
@@ -3147,15 +3203,18 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        coroutineScope.launch { scrobbler.onPlayingChanged(isPlaying, player.currentPosition) }
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
             failedInARow = 0
+            pauseWhenMuted.onPlaying()
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
             stopProgressUpdate()
             noteSpokenPosition(save = true)
             mayBeSaveRecentSong()
+            saveLongTrackPosition()
             mayBeSavePlaybackState()
             if (discordRPC?.isRpcRunning() == true) {
                 discordRPC?.closeRPC()
@@ -3188,7 +3247,13 @@ internal class MediaServiceHandlerImpl(
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         val lastPlayed = nowPlayingState.value.songEntity
         val currentState = simpleMediaState.value
-        if (currentState is SimpleMediaState.Progress && lastPlayed != null && lastPlayed.durationSeconds > 0) {
+        val listenEnded = heardTrack.onTransition(nowPlayingState.value.mediaItem.mediaId, mediaItem?.mediaId)
+        if (listenEnded &&
+            currentState is SimpleMediaState.Progress &&
+            lastPlayed != null &&
+            lastPlayed.durationSeconds > 0 &&
+            lastPlayed.videoId != dislikedSongs.unheardVideoId
+        ) {
             mayBeTrackingListeningLocal(lastPlayed, currentState.progress)
         }
         Logger.w(TAG, "Smooth Switching Transition Current Position: ${player.currentPosition}")
@@ -3206,6 +3271,7 @@ internal class MediaServiceHandlerImpl(
         if (mediaItem?.mediaId != nowPlayingState.value.mediaItem.mediaId) {
             Logger.w(TAG, "onMediaItemTransition: ${mediaItem?.mediaId}")
             if (mediaItem != null) {
+                onAnotherTrack(mediaItem)
                 getDataOfNowPlayingState(mediaItem)
             } else {
                 _nowPlayingState.update {
@@ -3218,6 +3284,7 @@ internal class MediaServiceHandlerImpl(
             // timestamps would otherwise keep the previous play's start/end. Refresh them so Discord's
             // progress bar restarts with the track.
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
+            if (player.repeatMode == PlayerConstants.REPEAT_MODE_ONE) sleepTimer.onTrackChanged()
         }
         // Fork: a song changed, so a pending "move on when more arrives" is done or overtaken.
         advanceWhenMore = false
@@ -3297,6 +3364,87 @@ internal class MediaServiceHandlerImpl(
 
     override fun onWaitingForNetwork() = showToast(ToastType.WaitingForNetwork)
 
+    /**
+     * The queue entry [passOverNotDownloaded] last left (id and position), so a late player error for it
+     * does not skip twice, while the same song further down the queue is still passed over.
+     */
+    private var passedOver: Pair<String, Int>? = null
+
+    /** Entries passed over in a row; once it covers the queue (Repeat all), playback stops as at its end. */
+    private var passOverStreak = 0
+
+    /**
+     * "Downloaded music only" switched on while a song that is not downloaded plays: it is passed over
+     * at once. Otherwise it would go on streaming (mpv and AVPlayer keep their open connection) or stop
+     * only when its buffer runs out (Android).
+     */
+    private fun observeOfflineOnly() {
+        coroutineScope.launch {
+            AppNetwork.settings.map { it.offlineOnly }.distinctUntilChanged().collect { offline ->
+                if (!offline) {
+                    // Switched off: the next switch-on passes the playing song over again, even the
+                    // entry it left last time (which the user may have resumed meanwhile).
+                    passedOver = null
+                    passOverStreak = 0
+                    return@collect
+                }
+                val current = player.currentMediaItem ?: return@collect
+                val currentId = current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                if (songRepository.getSongById(currentId).first()?.downloadState != DownloadState.STATE_DOWNLOADED) {
+                    passOverNotDownloaded(currentId)
+                } else if (current.isVideo() &&
+                    dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == TRUE &&
+                    player.currentMediaItem?.mediaId == current.mediaId
+                ) {
+                    // Downloaded while video playback was off, its video half still streams, and fails at
+                    // its next chunk. Loaded again where it is, the source factory leaves that half out
+                    // and the downloaded audio plays on (both halves downloaded: it is merged again).
+                    player.seekTo(player.currentMediaItemIndex, player.currentPosition)
+                }
+            }
+        }
+    }
+
+    /**
+     * Downloaded music only: a track that is not downloaded is passed over, the way an explicit one is,
+     * instead of failing to stream. At the end of the queue playback stops with a toast.
+     */
+    private fun passOverNotDownloaded(videoId: String) {
+        // The lookup that led here may finish after the track changed: its answer is about that
+        // track, never the one playing now.
+        if (player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO) != videoId) return
+        val entry = videoId to player.currentMediaItemIndex
+        if (passedOver == entry) return
+        passedOver = entry
+        passOverStreak++
+        Logger.i(TAG, "Downloaded music only: passing over $videoId")
+        if (player.hasNextMediaItem() && passOverStreak < player.mediaItemCount) {
+            player.seekToNext()
+        } else {
+            passOverStreak = 0
+            player.pause()
+            showToast(ToastType.NotDownloaded)
+        }
+    }
+
+    override fun onPlayerError(error: PlayerError) {
+        // Downloaded music only: a track that is not downloaded fails because the app is offline on
+        // purpose. It is passed over, not paused on or reported.
+        val currentId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        if (AppNetwork.current.offlineOnly && currentId != null) {
+            coroutineScope.launch {
+                val stored = songRepository.getSongById(currentId).first()
+                if (stored?.downloadState != DownloadState.STATE_DOWNLOADED) {
+                    passOverNotDownloaded(currentId)
+                } else {
+                    reportPlayerError(error)
+                }
+            }
+            return
+        }
+        reportPlayerError(error)
+    }
+
     // Songs that failed one after another, with none played in between.
     private var failedInARow = 0
 
@@ -3306,9 +3454,13 @@ internal class MediaServiceHandlerImpl(
      * skips by itself: that would move everyone in it. A lost network does not get here, the player
      * waits for it and loads the song again.
      */
-    override fun onPlayerError(error: PlayerError) {
+    private fun reportPlayerError(error: PlayerError) {
         Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-        if (error.errorCode != PlayerConstants.ERROR_CODE_TIMEOUT) pushPlayerError(error)
+        if (error.errorCode != PlayerConstants.ERROR_CODE_TIMEOUT) {
+            // The tier that gave this track its stream, as the info sheet shows it.
+            val videoId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+            pushPlayerError(error.copy(source = videoId?.let { streamRepository.getExtractSource(it) }))
+        }
         failedInARow += 1
         val title = player.currentMediaItem?.metadata?.title
         val skip =
@@ -3398,6 +3550,9 @@ internal class MediaServiceHandlerImpl(
         _controlState.update {
             it.copy(isCrossfading = isCrossfading)
         }
+        // teal.fm's short-track rule allows for a fade only when one really ran.
+        if (isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeStarted() }
+        if (!isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeEnded() }
         // A radio batch lands 1–3 s after the transition that asked for it, which with crossfade on
         // is mid-fade, and the adapters refuse to trim while fading (the fade remembers the track it
         // may revert to as a playlist POSITION). Retry the moment the fade ends, or users with

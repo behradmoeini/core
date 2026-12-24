@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.repository
 
 import com.maxrave.data.db.MusicDatabase
@@ -9,7 +28,13 @@ import com.maxrave.domain.data.model.library.LibraryCollectionPreview
 import com.maxrave.domain.data.model.library.LibraryOverview
 import com.maxrave.domain.data.type.RecentlyType
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.manager.NetworkPrefs
 import com.maxrave.domain.repository.CommonRepository
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.ktorext.network.AppProxy
+import com.maxrave.ktorext.network.DohProvider
+import com.maxrave.ktorext.network.NetworkSettings
+import com.maxrave.ktorext.network.ProxyKind
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.YouTubeLocale
 import com.maxrave.logger.Logger
@@ -138,23 +163,57 @@ internal class CommonRepositoryImpl(
                                 } else {
                                     clearProxyAuthenticator()
                                 }
-                                youTube.setProxy(
-                                    data.type == DataStoreManager.ProxyType.PROXY_TYPE_HTTP,
-                                    data.host,
-                                    data.port,
-                                )
-                                spotify.setProxy(
-                                    data.type == DataStoreManager.ProxyType.PROXY_TYPE_HTTP,
-                                    data.host,
-                                    data.port,
-                                )
                             }
                         } else {
                             clearProxyAuthenticator()
-                            youTube.removeProxy()
-                            spotify.removeProxy()
                         }
+                        // The proxy itself is not set on the YouTube and Spotify clients any more: their
+                        // engine (getEngine) takes it from AppNetwork per connection, and a fixed engine
+                        // proxy would win over that and lag behind it.
                     }
+                }
+            // Every connection the app opens reads its proxy, Secure DNS and "Downloaded music only"
+            // from AppNetwork, so the saved settings go there the moment they change.
+            val appNetworkJob =
+                launch {
+                    combine(
+                        combine(
+                            dataStoreManager.usingProxy,
+                            dataStoreManager.proxyType,
+                            dataStoreManager.proxyHost,
+                            dataStoreManager.proxyPort,
+                        ) { usingProxy, proxyType, proxyHost, proxyPort ->
+                            ProxyData(proxyType, proxyHost, proxyPort, "", "").takeIf { usingProxy == DataStoreManager.TRUE }
+                        },
+                        dataStoreManager.proxyUsername,
+                        dataStoreManager.proxyPassword,
+                        dataStoreManager.getString(NetworkPrefs.DOH_PROVIDER),
+                        dataStoreManager.getString(NetworkPrefs.DOH_CUSTOM_URL),
+                    ) { proxy, username, password, dohProvider, dohCustomUrl ->
+                        NetworkSettings(
+                            proxy =
+                                proxy?.takeIf { it.host.isNotBlank() && it.port in 1..65535 }?.let {
+                                    AppProxy(
+                                        kind = if (it.type == DataStoreManager.ProxyType.PROXY_TYPE_HTTP) ProxyKind.HTTP else ProxyKind.SOCKS,
+                                        host = it.host.trim(),
+                                        port = it.port,
+                                        username = username,
+                                        password = password,
+                                    )
+                                },
+                            doh = DohProvider.fromId(dohProvider),
+                            dohCustomUrl = dohCustomUrl.orEmpty(),
+                        )
+                    }.combine(dataStoreManager.getString(NetworkPrefs.OFFLINE_ONLY)) { settings, offlineOnly ->
+                        settings.copy(offlineOnly = offlineOnly == DataStoreManager.TRUE)
+                    }.distinctUntilChanged()
+                        .collectLatest { settings ->
+                            AppNetwork.update(settings)
+                            Logger.i(
+                                "Network",
+                                "proxy=${settings.proxy?.kind ?: "off"}, secureDns=${settings.doh?.id ?: "off"}, offlineOnly=${settings.offlineOnly}",
+                            )
+                        }
                 }
             val dataSyncIdJob =
                 launch {

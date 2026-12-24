@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package org.simpmusic.lyrics
 
 import com.maxrave.ktorext.encoding.brotli
@@ -13,6 +32,7 @@ import io.ktor.client.plugins.cookies.HttpCookies
 import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.delete
+import io.ktor.client.request.forms.FormDataContent
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.headers
@@ -21,9 +41,11 @@ import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.http.HttpHeaders
+import io.ktor.http.parameters
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
 import org.simpmusic.lyrics.am.AMTokenManager
+import org.simpmusic.lyrics.models.request.AudioAnalysisBody
 import org.simpmusic.lyrics.models.request.DeleteBody
 import org.simpmusic.lyrics.models.request.LyricsBody
 import org.simpmusic.lyrics.models.request.TranslatedLyricsBody
@@ -143,6 +165,17 @@ class SimpMusicLyrics {
         setBody(translatedLyricsBody)
     }
 
+    suspend fun insertAudioAnalysis(
+        audioAnalysisBody: AudioAnalysisBody,
+        hmacTimestamp: Pair<String, String>,
+    ) = httpClient.post(baseUrl + "audio-analysis") {
+        buildDefaultHeaders(
+            timestamp = hmacTimestamp.second,
+            hmac = hmacTimestamp.first,
+        )
+        setBody(audioAnalysisBody)
+    }
+
     suspend fun deleteLyrics(
         body: DeleteBody,
         hmacTimestamp: Pair<String, String>,
@@ -219,6 +252,78 @@ class SimpMusicLyrics {
             parameter("d", it)
         }
     }
+
+    suspend fun searchLrcRed(query: String) =
+        httpClient.get("https://lrc.red/api/v1") {
+            buildDefaultHeaders()
+            parameter("q", query)
+        }
+
+    suspend fun fetchLrcRedLyrics(url: String) =
+        httpClient.get(url) {
+            header(HttpHeaders.UserAgent, "SimpMusicLyrics/1.0")
+        }
+
+    // This host answers the same song search over HTTPS; KuGou's better known ones serve another
+    // host's certificate.
+    suspend fun searchKuGouSongs(query: String) =
+        httpClient.get("https://msearch.kugou.com/api/v3/search/song") {
+            buildDefaultHeaders()
+            parameter("format", "json")
+            parameter("keyword", query)
+            parameter("page", 1)
+            parameter("pagesize", 10)
+        }
+
+    suspend fun searchKuGouLyrics(
+        hash: String,
+        durationMs: Long,
+    ) = httpClient.get("https://krcs.kugou.com/search") {
+        buildDefaultHeaders()
+        parameter("ver", 1)
+        parameter("man", "yes")
+        parameter("client", "mobi")
+        parameter("hash", hash)
+        parameter("duration", durationMs)
+    }
+
+    suspend fun downloadKuGouLyrics(
+        id: String,
+        accessKey: String,
+    ) = httpClient.get("https://krcs.kugou.com/download") {
+        buildDefaultHeaders()
+        parameter("ver", 1)
+        parameter("client", "pc")
+        parameter("id", id)
+        parameter("accesskey", accessKey)
+        parameter("fmt", "krc")
+        parameter("charset", "utf8")
+    }
+
+    suspend fun searchNetEaseSongs(query: String) =
+        httpClient.post("https://music.163.com/api/cloudsearch/pc") {
+            header(HttpHeaders.UserAgent, "SimpMusicLyrics/1.0")
+            header(HttpHeaders.Referrer, "https://music.163.com/")
+            setBody(
+                FormDataContent(
+                    parameters {
+                        append("s", query)
+                        append("type", "1")
+                        append("limit", "10")
+                    },
+                ),
+            )
+        }
+
+    suspend fun fetchNetEaseLyrics(songId: Long) =
+        httpClient.get("https://music.163.com/api/song/lyric") {
+            buildDefaultHeaders()
+            header(HttpHeaders.Referrer, "https://music.163.com/")
+            parameter("id", songId)
+            // -1 asks for the newest line-synced (lv) and word-synced (yv) version.
+            parameter("lv", -1)
+            parameter("yv", -1)
+        }
 
     suspend fun searchAMArtist(
         name: String,

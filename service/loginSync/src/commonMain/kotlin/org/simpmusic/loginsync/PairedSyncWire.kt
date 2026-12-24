@@ -1,12 +1,26 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package org.simpmusic.loginsync
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
-import java.security.SecureRandom
-import java.util.zip.GZIPInputStream
-import java.util.zip.GZIPOutputStream
 import kotlin.io.encoding.Base64
 
 /*
@@ -52,29 +66,11 @@ object PairedSyncWire {
         phoneId: String,
     ): ByteArray = "simpmusic-library-sync/v1/$kind/${if (reply) "reply" else "request"}/$phoneId".encodeToByteArray()
 
-    private val random = SecureRandom()
+    internal fun nonce(): String = secureRandomBytes(16).toKeyHex()
 
-    internal fun nonce(): String = ByteArray(16).also(random::nextBytes).toKeyHex()
+    internal fun gzip(plain: ByteArray): ByteArray = gzipBytes(plain)
 
-    internal fun gzip(plain: ByteArray): ByteArray =
-        ByteArrayOutputStream().use { out ->
-            GZIPOutputStream(out).use { it.write(plain) }
-            out.toByteArray()
-        }
-
-    /** Null past [MAX_PLAIN_BYTES]: a body that inflates without end is refused, not swallowed. */
-    internal fun gunzip(packed: ByteArray): ByteArray? =
-        GZIPInputStream(ByteArrayInputStream(packed)).use { input ->
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                out.write(buffer, 0, read)
-                if (out.size() > MAX_PLAIN_BYTES) return null
-            }
-            out.toByteArray()
-        }
+    internal fun gunzip(packed: ByteArray): ByteArray? = gunzipBytes(packed, MAX_PLAIN_BYTES)
 }
 
 @Serializable

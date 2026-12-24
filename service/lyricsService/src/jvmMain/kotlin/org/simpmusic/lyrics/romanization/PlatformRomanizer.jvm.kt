@@ -1,11 +1,33 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package org.simpmusic.lyrics.romanization
 
 import com.atilika.kuromoji.ipadic.Tokenizer
+import com.maxrave.logger.Logger
 import net.sourceforge.pinyin4j.PinyinHelper
 import net.sourceforge.pinyin4j.format.HanyuPinyinCaseType
 import net.sourceforge.pinyin4j.format.HanyuPinyinOutputFormat
 import net.sourceforge.pinyin4j.format.HanyuPinyinToneType
 import net.sourceforge.pinyin4j.format.HanyuPinyinVCharType
+
+private const val TAG = "PlatformRomanizer"
 
 /**
  * Japanese and Chinese romanization on the JVM — shared verbatim by the Android and desktop
@@ -18,11 +40,19 @@ import net.sourceforge.pinyin4j.format.HanyuPinyinVCharType
  */
 internal actual object PlatformRomanizer {
     // Loading the ipadic dictionary costs real time and memory, so it happens once, on first use —
-    // never at startup, since most listeners never play a Japanese track.
-    private val tokenizer: Tokenizer by lazy { Tokenizer() }
+    // never at startup, since most listeners never play a Japanese track. Null, logged once, when the
+    // dictionary cannot be read: the classpath does not change while the app runs, so trying again on
+    // every line would only repeat the failure. A release build whose ProGuard renamed kuromoji
+    // failed here without a word (see proguard-desktop-rules.pro).
+    private val tokenizer: Tokenizer? by lazy {
+        runCatching { Tokenizer() }
+            .onFailure { Logger.w(TAG, "Japanese dictionary could not be loaded: $it") }
+            .getOrNull()
+    }
 
-    actual fun japanese(line: String): String? =
-        runCatching {
+    actual fun japanese(line: String): String? {
+        val tokenizer = tokenizer ?: return null
+        return runCatching {
             val reading =
                 buildString {
                     tokenizer.tokenize(line).forEach { token ->
@@ -36,6 +66,7 @@ internal actual object PlatformRomanizer {
                 }
             KanaRomanizer.romanize(reading)
         }.getOrNull()
+    }
 
     actual fun chinese(line: String): String? =
         runCatching {

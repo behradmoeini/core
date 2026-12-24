@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 @file:Suppress("ktlint:standard:no-wildcard-imports")
 
 package com.maxrave.data.repository
@@ -48,9 +67,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.mediaservice.handler.DownloadHandler
+import org.koin.mp.KoinPlatform.getKoin
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.domain.utils.isLive
 
 private const val TAG = "LocalPlaylistRepositoryImpl"
 
@@ -58,6 +82,7 @@ internal class LocalPlaylistRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
 ) : LocalPlaylistRepository {
+    private val downloadHandler: DownloadHandler by lazy { getKoin().get() }
     override fun getLocalPlaylist(id: Long) =
         wrapDataResource {
             localDataSource.getLocalPlaylist(id)
@@ -617,6 +642,24 @@ internal class LocalPlaylistRepositoryImpl(
                     }.onFailure {
                         emit(LocalResource.Error<String>("$errorMessage: ${it.message}"))
                     }
+            }
+
+            // A downloaded playlist downloads what is added to it here, mobile data included: the user
+            // just asked for it. Downloaded music only holds it back like every automatic download.
+            // Last, after YouTube has the song: Desktop waits here for the whole download, and a
+            // download service Android refuses to start must not cost the YouTube update.
+            if ((localPlaylist.downloadState == DownloadState.STATE_DOWNLOADED || localPlaylist.downloadState == DownloadState.STATE_DOWNLOADING) &&
+                !AppNetwork.current.offlineOnly
+            ) {
+                try {
+                    localDataSource.getSong(song.videoId)?.takeIf { it.downloadState == DownloadState.STATE_NOT_DOWNLOADED && !it.isLive }?.let {
+                        downloadHandler.downloadTrack(it.videoId, it.title, it.thumbnails.orEmpty())
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    Logger.w(TAG, "Download of a song added to a downloaded playlist did not start: ${e.message}")
+                }
             }
         }.flowOn(Dispatchers.IO)
 

@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package org.simpmusic.lyrics.romanization
 
 import com.maxrave.domain.data.model.lyrics.RomanizationLanguage
@@ -15,6 +34,14 @@ internal enum class LineScript {
     DEVANAGARI,
     GURMUKHI,
     CYRILLIC,
+    BENGALI,
+    GUJARATI,
+    TAMIL,
+    TELUGU,
+    KANNADA,
+    MALAYALAM,
+    GREEK,
+    GEORGIAN,
 }
 
 private const val HIRAGANA_START = '぀'
@@ -48,6 +75,19 @@ internal fun Char.isGurmukhi(): Boolean = this in GURMUKHI_START..GURMUKHI_END
 
 internal fun Char.isCyrillic(): Boolean = this in CYRILLIC_START..CYRILLIC_END
 
+/** Scripts that belong to one language each, so one letter is enough to name it. */
+private val SINGLE_LANGUAGE_SCRIPTS =
+    listOf(
+        LineScript.BENGALI to listOf('\u0980'..'\u09FF'),
+        LineScript.GUJARATI to listOf('\u0A80'..'\u0AFF'),
+        LineScript.TAMIL to listOf('\u0B80'..'\u0BFF'),
+        LineScript.TELUGU to listOf('\u0C00'..'\u0C7F'),
+        LineScript.KANNADA to listOf('\u0C80'..'\u0CFF'),
+        LineScript.MALAYALAM to listOf('\u0D00'..'\u0D7F'),
+        LineScript.GREEK to listOf('\u0370'..'\u03FF'),
+        LineScript.GEORGIAN to listOf('\u10A0'..'\u10FF', '\u1C90'..'\u1CBF'),
+    )
+
 /**
  * The script [line] is predominantly written in.
  *
@@ -62,6 +102,9 @@ internal fun detectScript(line: String): LineScript {
     if (line.any { it.isGurmukhi() }) return LineScript.GURMUKHI
     if (line.any { it.isCyrillic() }) return LineScript.CYRILLIC
     if (line.any { it.isHan() }) return LineScript.HAN
+    SINGLE_LANGUAGE_SCRIPTS.forEach { (script, ranges) ->
+        if (line.any { char -> ranges.any { char in it } }) return script
+    }
     return LineScript.LATIN
 }
 

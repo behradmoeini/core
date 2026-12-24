@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.media3.service.download
 
 import android.content.Context
@@ -20,12 +39,16 @@ import androidx.media3.exoplayer.offline.DownloadNotificationHelper
 import androidx.media3.exoplayer.offline.DownloadRequest
 import androidx.media3.exoplayer.offline.DownloadService
 import androidx.media3.exoplayer.scheduler.Requirements
-import coil3.ImageLoader
+import coil3.SingletonImageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.common.QUALITY
+import com.maxrave.common.VIDEO_QUALITY
+import com.maxrave.media3.di.cachedStreamItag
+import com.maxrave.media3.di.itagOfUrl
+import com.maxrave.media3.di.recordCachedStreamItag
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.player.BackupAudio
@@ -55,6 +78,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.util.concurrent.Executor
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 /** Kept with a download in the cache: which file it is being made from. */
 private const val ORIGIN = "listen_origin"
@@ -90,6 +114,7 @@ internal class DownloadUtils(
                 .setUpstreamDataSourceFactory(
                     RangedDataSource.Factory(
                         // Fork: also opens files, for a song that came from another service (see BackupAudio).
+                        // mediaHttpClient carries the app network settings (proxy, Secure DNS, "Downloaded music only").
                         DefaultDataSource.Factory(context, OkHttpDataSource.Factory(mediaHttpClient)),
                     ) { mediaId ->
                         Logger.w("Stream", "Address of $mediaId was turned down, the next try gets a new one")
@@ -128,15 +153,53 @@ internal class DownloadUtils(
             if (audioOnly && BackupAudio.comesFirst(mediaId)) {
                 fromBackup(dataSpec, mediaId)?.let { return@Factory it }
             }
+            // A download already part way (Pause all, then Resume) goes on in the quality its bytes are
+            // in, whatever the download quality is now or whichever link the shared format row holds:
+            // CacheWriter keeps those bytes and fetches only the rest.
+            // Fork: bytes that came from another service (see madeFrom) are not a stream to go on with.
+            val fromYouTube = downloadCache.getContentMetadata(mediaId).get(ORIGIN, YOUTUBE) == YOUTUBE
+            val partlyDownloaded = fromYouTube && downloadCache.getCachedSpans(mediaId).isNotEmpty()
+            val keptItag = if (partlyDownloaded) cachedStreamItag(downloadCache, mediaId) else null
+            // A fresh download takes the stored link only when it is in the download quality: the format
+            // row is shared with playback, which may have resolved it for another quality (mobile data).
+            val wantedItag =
+                when {
+                    partlyDownloaded -> keptItag
+                    mediaId.contains(MERGING_DATA_TYPE.VIDEO) ->
+                        runBlocking {
+                            VIDEO_QUALITY.itags.getOrNull(VIDEO_QUALITY.items.indexOf(dataStoreManager.videoDownloadQuality.first()))
+                                ?: ITAG.VIDEO_360P
+                        }
+                    else -> runBlocking { QUALITY.itagOf(dataStoreManager.downloadQuality.first()) }
+                }
+
+            // Fork: a fresh download also takes the other 256 kbps rendition of the quality asked for.
+            fun fits(url: String): Boolean {
+                val itag = itagOfUrl(url)
+                return wantedItag == null ||
+                    itag == wantedItag ||
+                    (!partlyDownloaded && itag != null && itag == ITAG.highQualityTwinOf(wantedItag))
+            }
+
+            fun useLink(url: String) {
+                // The stream the saved bytes are in is no longer offered (getStream fell back to another):
+                // appended, the file would not play, so this download fails instead (it can be removed
+                // and downloaded again).
+                if (partlyDownloaded && keptItag != null && itagOfUrl(url) != keptItag) {
+                    throw java.io.IOException("Cannot resume $mediaId: its stream (itag $keptItag) is no longer offered")
+                }
+                if (!partlyDownloaded) recordCachedStreamItag(downloadCache, mediaId, url)
+                dataSpecReturn = dataSpec.withUri(url.toUri())
+                resolved = true
+            }
             runBlocking(Dispatchers.IO) {
                 if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
                     val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                     streamRepository.getNewFormat(id).lastOrNull()?.let {
                         val videoUrl = it.videoUrl
-                        if (videoUrl != null && it.expiredTime > now()) {
+                        if (videoUrl != null && it.expiredTime > now() && fits(videoUrl)) {
                             Logger.d("Stream", "Video from format")
-                            dataSpecReturn = dataSpec.withUri(videoUrl.toUri())
-                            resolved = true
+                            useLink(videoUrl)
                             return@runBlocking
                         }
                     }
@@ -146,21 +209,16 @@ internal class DownloadUtils(
                             id,
                             isDownloading = true,
                             true,
+                            keepItag = keptItag,
                         ).lastOrNull()
-                        ?.let {
-                            dataSpecReturn = dataSpec.withUri(it.toUri())
-                            resolved = true
-                        }
+                        ?.let { useLink(it) }
                 } else {
                     streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
                         val audioUrl = it.audioUrl
                         // Only one of the quality asked for: it may have been stored by playing the song.
-                        val wanted = QUALITY.itagOf(dataStoreManager.downloadQuality.first())
-                        val rightQuality = it.itag == wanted || it.itag == ITAG.highQualityTwinOf(wanted)
-                        if (audioUrl != null && rightQuality && it.expiredTime > now()) {
+                        if (audioUrl != null && it.expiredTime > now() && fits(audioUrl)) {
                             Logger.d("Stream", "Audio from format")
-                            dataSpecReturn = dataSpec.withUri(audioUrl.toUri())
-                            resolved = true
+                            useLink(audioUrl)
                             return@runBlocking
                         }
                     }
@@ -170,6 +228,7 @@ internal class DownloadUtils(
                             mediaId,
                             isDownloading = true,
                             isVideo = false,
+                            keepItag = keptItag,
                         ).lastOrNull()
                         ?.let {
                             if (it.contains("MPD")) {
@@ -178,8 +237,7 @@ internal class DownloadUtils(
                                     ByteArrayInputStream(it.toByteArray()),
                                 )
                             }
-                            dataSpecReturn = dataSpec.withUri(it.toUri())
-                            resolved = true
+                            useLink(it)
                         }
                 }
             }
@@ -275,6 +333,11 @@ internal class DownloadUtils(
     override val downloadTask: StateFlow<Map<String, Int>> get() = _downloadTask
     val downloadingVideoIds = MutableStateFlow<MutableSet<String>>(mutableSetOf())
 
+    /** pending_download as last read (videoId → reason), so the collector writes only what changes. */
+    private val pendingRows = MutableStateFlow<Map<String, Int>>(emptyMap())
+
+    private var stoppedRowsChecked = false
+
     /**
      * Use thumbnail to check video or audio. The video stream is fetched only while
      * "play video instead of audio" is on: playback merges it in for nothing else.
@@ -283,6 +346,21 @@ internal class DownloadUtils(
         videoId: String,
         title: String,
         thumbnail: String,
+    ) = startDownload(videoId, title, thumbnail, honourPause = true)
+
+    /**
+     * [honourPause] is false for Retry: a song the user retries starts even while Pause all holds others.
+     * A Pause all pressed since [pausesSince] (the start of this call, or of the Retry it is part of)
+     * holds it all the same. [videoFailed] (Retry) sends the video again whatever the settings say now:
+     * it was asked for once, and Media3 holds it failed.
+     */
+    private suspend fun startDownload(
+        videoId: String,
+        title: String,
+        thumbnail: String,
+        honourPause: Boolean,
+        pausesSince: Int = pauseCount,
+        videoFailed: Boolean = false,
     ) {
         // Every download path ends here, so this is where a broadcast already known to be live
         // is turned away. One not known yet is refused when its stream resolves.
@@ -291,8 +369,9 @@ internal class DownloadUtils(
             songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
             return
         }
-        var isVideo = false
-        if (!DirectAudio.isDirect(videoId) &&
+        var isVideo = videoFailed
+        if (!isVideo &&
+            !DirectAudio.isDirect(videoId) &&
             dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.Values.TRUE
         ) {
             val request =
@@ -301,10 +380,24 @@ internal class DownloadUtils(
                     .data(thumbnail)
                     .diskCachePolicy(CachePolicy.ENABLED)
                     .build()
-            val imageResult = ImageLoader(context).execute(request)
+            // The app's own loader: its OkHttp carries the proxy, Secure DNS and "Downloaded music only".
+            val imageResult = SingletonImageLoader.get(context).execute(request)
             if (imageResult.image?.height != imageResult.image?.width && imageResult.image != null) {
                 isVideo = true
             }
+        }
+        // While Pause all holds, a new download is added stopped and waits for Resume with the rest.
+        // A Pause all pressed while this was being prepared (the thumbnail above can take a while) holds
+        // it too, Retry or not: it is not in _downloads yet, so Pause all itself cannot reach it.
+        val paused =
+            pauseCount != pausesSince ||
+                (honourPause && songRepository.getPendingDownloads(PendingDownloadEntity.PAUSED).isNotEmpty())
+        val stopReason = if (paused) STOP_REASON_PAUSED else Download.STOP_REASON_NONE
+        if (paused) {
+            songRepository.setPendingDownload(videoId, PendingDownloadEntity.PAUSED, title, thumbnail)
+        } else if (videoId in pendingRows.value) {
+            // Asked for again: it is no longer waiting for Retry.
+            songRepository.clearPendingDownload(videoId)
         }
         val downloadRequest =
             DownloadRequest
@@ -316,6 +409,7 @@ internal class DownloadUtils(
             context,
             MusicDownloadService::class.java,
             downloadRequest,
+            stopReason,
             false,
         )
         if (isVideo) {
@@ -330,7 +424,77 @@ internal class DownloadUtils(
                 context,
                 MusicDownloadService::class.java,
                 downloadRequestVideo,
+                stopReason,
                 false,
+            )
+        }
+    }
+
+    /**
+     * Stops every download that has not finished with a stop reason of its own, so Media3 keeps what
+     * it has and the stop survives a restart. Not DownloadManager.pauseDownloads(): the service
+     * resumes that one by itself (MusicDownloadService.onDownloadsPausedChanged).
+     */
+    override suspend fun pauseAll() {
+        pauseCount++
+        val running = setOf(Download.STATE_QUEUED, Download.STATE_DOWNLOADING, Download.STATE_RESTARTING)
+        _downloads.value
+            .filterValues { (audio, video) -> audio?.state in running || video?.state in running }
+            .keys
+            .forEach { videoId ->
+                listOf(videoId, MERGING_DATA_TYPE.VIDEO + videoId).forEach { id ->
+                    // A stop reason for an id Media3 does not have is ignored.
+                    DownloadService.sendSetStopReason(context, MusicDownloadService::class.java, id, STOP_REASON_PAUSED, false)
+                }
+                songRepository.setPendingDownload(videoId, PendingDownloadEntity.PAUSED)
+            }
+    }
+
+    // Resume and Retry run in the downloads' own scope, waited for by the caller: a screen closed
+    // meanwhile (its scope cancelled) must not stop them between clearing a row and starting its song.
+    override suspend fun resumeAll() = coroutineScope.launch { resumeRows() }.join()
+
+    override suspend fun retryFailed() = coroutineScope.launch { retryRows() }.join()
+
+    private suspend fun resumeRows() {
+        val paused = songRepository.getPendingDownloads(PendingDownloadEntity.PAUSED)
+        // Media3 first, the rows after: a process that dies in between leaves rows for downloads that
+        // run, which their completion clears, rather than stopped downloads with no row to resume.
+        val restart =
+            paused.filter { row ->
+                val held = row.videoId in _downloads.value
+                if (held) {
+                    listOf(row.videoId, MERGING_DATA_TYPE.VIDEO + row.videoId).forEach { id ->
+                        DownloadService.sendSetStopReason(context, MusicDownloadService::class.java, id, Download.STOP_REASON_NONE, false)
+                    }
+                }
+                !held
+            }
+        // Only the rows read above: a Pause all still writing its rows must not lose one written meanwhile.
+        paused.forEach { songRepository.clearPendingDownload(it.videoId) }
+        // Media3 no longer has these (removed meanwhile): ask for them afresh.
+        restart.forEach { row -> downloadTrack(row.videoId, row.title, row.thumbnail.orEmpty()) }
+    }
+
+    /** Pause all presses so far: a Retry still going through its rows when one comes in pauses the rest. */
+    @Volatile
+    private var pauseCount = 0
+
+    /** Adding a failed download again restarts it in Media3, from the bytes it kept. */
+    private suspend fun retryRows() {
+        val failed = songRepository.getPendingDownloads(PendingDownloadEntity.FAILED)
+        val pausesBefore = pauseCount
+        // Row by row, only those read: a failure recorded meanwhile keeps its row. One left FAILED in
+        // Media3 by a process that dies midway gets its row back from the collector.
+        failed.forEach { row ->
+            songRepository.clearPendingDownload(row.videoId)
+            startDownload(
+                row.videoId,
+                row.title,
+                row.thumbnail.orEmpty(),
+                honourPause = false,
+                pausesSince = pausesBefore,
+                videoFailed = _downloads.value[row.videoId]?.second?.state == DownloadHandler.STATE_FAILED,
             )
         }
     }
@@ -349,9 +513,11 @@ internal class DownloadUtils(
             id,
             false,
         )
+        coroutineScope.launch { songRepository.clearPendingDownload(videoId) }
     }
 
     override fun removeAllDownloads() {
+        coroutineScope.launch { songRepository.clearPendingDownloads() }
         _downloads.value = emptyMap()
         _downloadTask.value = emptyMap()
         downloadingVideoIds.value = mutableSetOf()
@@ -373,6 +539,9 @@ internal class DownloadUtils(
             }
         }
         coroutineScope.launch {
+            songRepository.getPendingDownloads().collect { rows -> pendingRows.value = rows.associate { it.videoId to it.reason } }
+        }
+        coroutineScope.launch {
             var previousIds = emptySet<String>()
             downloads.collect { download ->
                 // A song that left the map was removed (onDownloadRemoved, removeAllDownloads).
@@ -386,8 +555,21 @@ internal class DownloadUtils(
                         }
                     }
                     songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+                    if (videoId in pendingRows.value) songRepository.clearPendingDownload(videoId)
                 }
                 previousIds = download.keys.toSet()
+                // Once, on the first full list: a download Pause all stopped whose row is gone (the process
+                // died inside resumeAll before Media3 heard of it) gets its row back, so Resume can reach it.
+                if (!stoppedRowsChecked && download.isNotEmpty()) {
+                    stoppedRowsChecked = true
+                    // From the table itself: pendingRows may not have been read yet this early.
+                    val rows = songRepository.getPendingDownloads().first().map { row -> row.videoId }.toSet()
+                    download.forEach { (videoId, parts) ->
+                        // Only Pause all gives a download a stop reason in this app, so STOPPED is always its.
+                        val stopped = listOfNotNull(parts.first, parts.second).any { it.state == Download.STATE_STOPPED }
+                        if (stopped && videoId !in rows) songRepository.setPendingDownload(videoId, PendingDownloadEntity.PAUSED)
+                    }
+                }
                 download.forEach {
                     val videoId = it.key
                     val audio = it.value.first?.state
@@ -398,6 +580,9 @@ internal class DownloadUtils(
                             // would read it as downloading and write that over the
                             // NOT_DOWNLOADED the caller has just set.
                             DownloadState.STATE_NOT_DOWNLOADED
+                        } else if (audio == Download.STATE_STOPPED || video == Download.STATE_STOPPED) {
+                            // Paused by Pause all: waiting, with the bytes Media3 kept.
+                            DownloadState.STATE_PREPARING
                         } else {
                             when (audio to video) {
                                 Download.STATE_COMPLETED to Download.STATE_COMPLETED -> DownloadState.STATE_DOWNLOADED
@@ -416,6 +601,19 @@ internal class DownloadUtils(
                         it.toMutableMap().apply {
                             set(videoId, combineState)
                         }
+                    }
+                    // Failed downloads wait for Retry in pending_download; a finished one leaves it.
+                    val pendingReason = pendingRows.value[videoId]
+                    val failed = audio == Download.STATE_FAILED || video == Download.STATE_FAILED
+                    // Judged on the parts, not combineState: audio done with its video failed reads as
+                    // downloading there, yet nothing is left running and only Retry can finish it.
+                    val settled = audio !in UNSETTLED_STATES && video !in UNSETTLED_STATES
+                    if (combineState == DownloadState.STATE_DOWNLOADED && pendingReason != null) {
+                        songRepository.clearPendingDownload(videoId)
+                    } else if (failed && settled && pendingReason != PendingDownloadEntity.FAILED) {
+                        // Also over a PAUSED row: with nothing left running it is no longer paused (a part
+                        // that failed before Pause all stays failed through Resume), and only Retry helps.
+                        songRepository.setPendingDownload(videoId, PendingDownloadEntity.FAILED)
                     }
                     when (combineState) {
                         DownloadState.STATE_DOWNLOADED -> {
@@ -545,3 +743,16 @@ internal class DownloadUtils(
         )
     }
 }
+
+/** The stop reason Pause all sets on a download; any value but STOP_REASON_NONE keeps it stopped. */
+private const val STOP_REASON_PAUSED = 1
+
+/** Download states with work still to come (or a removal under way), so not yet a failure to retry. */
+private val UNSETTLED_STATES =
+    setOf(
+        Download.STATE_QUEUED,
+        Download.STATE_DOWNLOADING,
+        Download.STATE_RESTARTING,
+        Download.STATE_STOPPED,
+        Download.STATE_REMOVING,
+    )

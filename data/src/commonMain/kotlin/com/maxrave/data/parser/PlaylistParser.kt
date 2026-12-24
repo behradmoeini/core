@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.parser
 
 import com.maxrave.domain.data.entities.SetVideoIdEntity
@@ -18,6 +37,36 @@ import com.maxrave.kotlinytmusicscraper.models.response.SearchResponse
 import com.maxrave.kotlinytmusicscraper.pages.PodcastItem
 import com.maxrave.logger.Logger
 import kotlinx.datetime.LocalDateTime
+
+private val groupedTrackCount = Regex("""\p{Nd}{1,3}([., ])\p{Nd}{3}(?:\1\p{Nd}{3})*""")
+private val compactTrackCount = Regex("""(\p{Nd}+)(?:[.,](\p{Nd}+))?""")
+
+internal fun parseTrackCountFromSubtitle(runs: List<String?>?): Int {
+    if (runs.isNullOrEmpty()) return 0
+    val raw = runs[if (runs.size >= 5) 2 else 0] ?: return 0
+    val text = raw.trim().replace('\u00A0', ' ').replace('\u202F', ' ')
+    val prefix = text.takeWhile { it.isDigit() || it in "., " }
+    val number = prefix.trimEnd()
+    val unit = text.drop(prefix.length).takeWhile { !it.isWhitespace() }
+    val decimalPlaces = when (unit.uppercase()) {
+        "K" -> 3
+        "M" -> 6
+        "B" -> 9
+        else -> 0
+    }
+    if (decimalPlaces == 0) {
+        // A label may follow a space, but an unknown suffix glued to the number is not a count.
+        if (unit.isNotEmpty() && prefix.length == number.length) return 0
+        val digits = if (groupedTrackCount.matches(number)) number.filter(Char::isDigit) else number
+        return digits.toIntOrNull() ?: 0
+    }
+
+    // With K/M/B, a comma or period is decimal. Shift digits exactly, without Float rounding.
+    val match = compactTrackCount.matchEntire(number) ?: return 0
+    val fraction = match.groupValues[2].trimEnd('0')
+    if (fraction.length > decimalPlaces) return 0
+    return (match.groupValues[1] + fraction.padEnd(decimalPlaces, '0')).toIntOrNull() ?: 0
+}
 
 internal fun parsePlaylistData(
     header: Any?,
@@ -161,34 +210,7 @@ internal fun parsePlaylistData(
                         ?.text
                 Logger.d("PlaylistParser", "title: $title")
                 val secondSubtitle = header.secondSubtitle?.runs
-                if (!secondSubtitle.isNullOrEmpty()) {
-                    /**
-                     * Fuck Kotlin
-                     * Ref: https://stackoverflow.com/q/48379981/20605098
-                     */
-                    trackCount =
-                        try {
-                            if (secondSubtitle.size >= 5) {
-                                secondSubtitle
-                                    .getOrNull(2)
-                                    ?.text
-                                    ?.split("\\s".toRegex())
-                                    ?.firstOrNull()
-                                    ?.toInt() ?: 0
-                            } else {
-                                secondSubtitle
-                                    .firstOrNull()
-                                    ?.text
-                                    ?.split("\\s".toRegex())
-                                    ?.firstOrNull()
-                                    ?.toInt() ?: 0
-                            }
-                        } catch (e: Exception) {
-                            Logger.e("PlaylistParser", "Error parsing track count: ${e.message}")
-                            e.printStackTrace()
-                            0
-                        }
-                }
+                trackCount = parseTrackCountFromSubtitle(secondSubtitle?.map { it.text })
                 year =
                     header.subtitle
                         ?.runs

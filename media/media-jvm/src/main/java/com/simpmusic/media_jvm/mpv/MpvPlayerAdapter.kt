@@ -1,5 +1,29 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.simpmusic.media_jvm.mpv
 
+import com.maxrave.domain.data.player.GenericCastState
+import com.maxrave.domain.mediaservice.player.RemoteOutputs
+import com.maxrave.domain.mediaservice.player.RemoteRenderer
+import com.maxrave.domain.mediaservice.player.RemoteStatus
+import com.maxrave.domain.mediaservice.player.toRemoteMedia
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
@@ -36,9 +60,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import com.maxrave.ktorext.network.AppNetwork
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -48,6 +75,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.lastOrNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -101,6 +129,31 @@ class MpvPlayerAdapter(
     init {
         if (MpvLibrary.INSTANCE == null) {
             Logger.e(TAG, "libmpv not available — playback will fail until mpv is installed.")
+        }
+
+        // A precached track holds the link it was opened with, direct or through StreamRelay as the
+        // settings were then, and keeps using it for every later read: after a change of proxy, Secure
+        // DNS or "Downloaded music only" it is dropped and precached again under the new settings.
+        coroutineScope.launch {
+            AppNetwork.settings
+                .map { Triple(it.proxy, it.dohUrl, it.offlineOnly) }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    cancelPrecaching()
+                    clearPrecacheExceptCurrentInternal()
+                    triggerPrecachingInternal()
+                }
+        }
+
+        coroutineScope.launch {
+            RemoteOutputs.active.collectLatest { renderer ->
+                if (renderer !== remote) {
+                    if (remote != null) leaveRemote()
+                    if (renderer != null) enterRemote(renderer)
+                }
+                renderer?.status?.collect { status -> onRemoteStatus(renderer, status) }
+            }
         }
 
         // Load crossfade settings
@@ -233,6 +286,10 @@ class MpvPlayerAdapter(
     /** See MediaPlayerInterface.crossfadeSuppressed — set while in a Listen Together room. */
     override var crossfadeSuppressed: Boolean = false
 
+    /** See MediaPlayerInterface.crossfadeHeldBySleepTimer. */
+    @Volatile
+    override var crossfadeHeldBySleepTimer: Boolean = false
+
     @Volatile
     private var crossfadeDurationMs = 5000
 
@@ -300,6 +357,13 @@ class MpvPlayerAdapter(
     private var retryVideoId: String? = null
     private val maxRetryCount = 2
 
+    // LAN cast (DLNA, Sonos, FCast): while a receiver is connected the queue plays there and no mpv
+    // handle is open. Followed from RemoteOutputs.active, written only by the output switcher.
+    private var remote: RemoteRenderer? = null
+    private var remoteLoading = false
+    private var remoteEndHandled = false
+    private var remoteStatusAt = TimeSource.Monotonic.markNow()
+
     // Playlist management
     private val playlist = mutableListOf<GenericMediaItem>()
     private var localCurrentMediaItemIndex = -1
@@ -340,6 +404,18 @@ class MpvPlayerAdapter(
 
     override fun play() {
         Logger.d(TAG, "play() called (current state: $internalState)")
+        remote?.let { renderer ->
+            internalPlayWhenReady = true
+            // While a track is being handed over, the load itself starts it from internalPlayWhenReady.
+            coroutineScope.launch {
+                if (internalState == InternalState.ENDED) {
+                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                } else if (!remoteLoading) {
+                    runCatching { renderer.play() }
+                }
+            }
+            return
+        }
         coroutineScope.launch {
             when (internalState) {
                 InternalState.READY, InternalState.ENDED, InternalState.PAUSED -> {
@@ -382,6 +458,16 @@ class MpvPlayerAdapter(
 
     override fun pause() {
         Logger.d(TAG, "pause() called (current state: $internalState)")
+        remote?.let { renderer ->
+            internalPlayWhenReady = false
+            coroutineScope.launch { if (!remoteLoading) runCatching { renderer.pause() } }
+            // Clear sleep-timer attenuation before local playback resumes.
+            if (internalSleepFadeFactor < 1f) {
+                internalSleepFadeFactor = 1f
+                forEachLiveHandle { it.setSleepFadeVolume(100) }
+            }
+            return
+        }
         coroutineScope.launch {
             try {
                 // Pausing mid-crossfade stays on A+1 — the track the UI already shows — and freezes
@@ -429,6 +515,12 @@ class MpvPlayerAdapter(
     }
 
     override fun stop() {
+        // On a LAN receiver Stop pauses it: the session stays, nothing starts on this computer.
+        remote?.let { renderer ->
+            internalPlayWhenReady = false
+            coroutineScope.launch { runCatching { renderer.pause() } }
+            return
+        }
         coroutineScope.launch {
             currentPlayer?.let { player ->
                 Logger.d(TAG, "Stop called")
@@ -444,6 +536,14 @@ class MpvPlayerAdapter(
         if (isCurrentTrackLive()) return
         // Updated here rather than inside the coroutine so the UI reflects the seek immediately.
         cachedPosition = positionMs
+        remote?.let { renderer ->
+            remoteStatusAt = TimeSource.Monotonic.markNow()
+            coroutineScope.launch {
+                runCatching { renderer.seek(positionMs) }
+                notifyListeners { onSeeked(positionMs) }
+            }
+            return
+        }
         // The mpv call hops to the player thread, same as the volume setters: reaching into a
         // handle from the caller's thread races the release that happens on the player thread, and
         // a handle destroyed between the isReleased check and the native call is a use-after-free.
@@ -547,16 +647,24 @@ class MpvPlayerAdapter(
             // A live broadcast has no start to go back to, so Previous always means the previous track.
             if (cachedPosition > positionThresholdMs && !isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: pos=${cachedPosition}ms > ${positionThresholdMs}ms — seeking to start")
-                currentPlayer?.seekTo(0)
-                cachedPosition = 0
+                if (remote != null) {
+                    seekTo(0L)
+                } else {
+                    currentPlayer?.seekTo(0)
+                    cachedPosition = 0
+                }
             } else if (hasPreviousMediaItem()) {
                 Logger.d(TAG, "seekToPrevious: pos=${cachedPosition}ms <= ${positionThresholdMs}ms — going to previous track")
                 val prevIndex = getPreviousMediaItemIndex()
                 seekTo(prevIndex, 0)
             } else if (!isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: No previous item, seeking to start")
-                currentPlayer?.seekTo(0)
-                cachedPosition = 0
+                if (remote != null) {
+                    seekTo(0L)
+                } else {
+                    currentPlayer?.seekTo(0)
+                    cachedPosition = 0
+                }
             }
         }
     }
@@ -917,10 +1025,14 @@ class MpvPlayerAdapter(
     // ========== Playback State Properties ==========
 
     override val isPlaying: Boolean
-        get() = internalState == InternalState.PLAYING
+        get() = remote?.status?.value?.playing ?: (internalState == InternalState.PLAYING)
 
     override val currentPosition: Long
-        get() = cachedPosition
+        get() =
+            remote?.status?.value?.let { status ->
+                // The receiver reports its position about once a second; carried forward while it plays.
+                cachedPosition + if (status.playing) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
+            } ?: cachedPosition
 
     override val duration: Long
         get() = cachedDuration
@@ -1345,9 +1457,19 @@ class MpvPlayerAdapter(
         forEachLiveHandle { it.setEightD(null) }
     }
 
-    /** 8D bookkeeping every listened-to handle needs: the first install, and the live phase after each seek. */
+    /**
+     * Bookkeeping every listened-to handle needs: 8D's first install and its live phase after each seek,
+     * and a chorus or flanger that was waiting for audio.
+     */
     private open inner class EightDSyncListener : MpvPlayerEventAdapter() {
-        override fun restarted(player: MpvPlayer) = syncEightD(player)
+        override fun restarted(player: MpvPlayer) {
+            coroutineScope.launch {
+                // Looked at here rather than on the event thread: a setAudioEffects running right now may
+                // have found no audio yet and be about to raise the flag.
+                if (player.modulationWaiting) player.setAudioEffects(internalAudioEffects, ensureReverbIr(internalAudioEffects))
+            }
+            syncEightD(player)
+        }
 
         override fun seeking(player: MpvPlayer) = syncEightD(player)
 
@@ -1363,7 +1485,7 @@ class MpvPlayerAdapter(
     /**
      * Whether [next] differs from [previous] only in how much reverb is mixed in.
      *
-     * Everything else — a different preset, a changed delay, an effect switched on or off — needs
+     * Everything else — a different preset, any change of another effect — needs
      * a new graph, because the impulse response and the echo taps are baked into the filter string
      * at parse time. The mix alone is a live `amix` weight.
      */
@@ -1373,7 +1495,7 @@ class MpvPlayerAdapter(
     ): Boolean {
         val before = previous.reverb ?: return false
         val after = next.reverb ?: return false
-        return previous.delay == next.delay && before.preset == after.preset
+        return previous.copy(reverb = null) == next.copy(reverb = null) && before.preset == after.preset
     }
 
     // ========== Audio Output ==========
@@ -1384,6 +1506,56 @@ class MpvPlayerAdapter(
     /** The mpv device the user picked, or null for mpv's `auto` (the system default). */
     @Volatile
     private var preferredAudioDevice: String? = null
+
+    private val _activeOutput = MutableStateFlow<AudioOutput?>(null)
+
+    /**
+     * The device the user picked here, or else the system's default one. Moving only this app's stream to
+     * another device in the system's own mixer does not show: mpv does not say where its stream went.
+     */
+    override val activeOutput: StateFlow<AudioOutput?> = _activeOutput.asStateFlow()
+
+    init {
+        // Nothing tells when the system's default device changes, so it is asked, and only while somebody
+        // wants to know.
+        coroutineScope.launch {
+            _activeOutput.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { wanted ->
+                if (!wanted) _activeOutput.value = null // nothing old to start from next time
+                while (wanted) {
+                    // Paused counts too: a curve can be edited before pressing play. Only a hidden, silent app rests.
+                    if (isPlaying || AppOnScreen.onScreen.value || _activeOutput.value == null) publishActiveOutput()
+                    delay(ACTIVE_OUTPUT_POLL_MS)
+                }
+            }
+        }
+    }
+
+    override suspend fun readSystemOutputMuted(): Boolean? {
+        // The system's mute keys act on its default device. A device picked here is left to the app's own volume.
+        if (preferredAudioDevice != null) return null
+        return withContext(Dispatchers.IO) { SystemDefaultOutput.readMuted() }
+    }
+
+    private suspend fun publishActiveOutput() {
+        val key =
+            preferredAudioDevice?.let(::audioOutputKey) ?: run {
+                val system = withContext(Dispatchers.IO) { SystemDefaultOutput.read() }
+                // Picked in the app while the answer was on its way: that pick has published itself.
+                if (preferredAudioDevice != null) return
+                system ?: DEFAULT_OUTPUT_KEY
+            }
+        // mpv only supplies the name. Its list is read again when the device is new to it.
+        if (_audioOutputs.value.none { it.key == key }) readAudioOutputs()
+        val listed = _audioOutputs.value.firstOrNull { it.key == key }
+        _activeOutput.value =
+            AudioOutput(
+                id = listed?.id ?: key,
+                name = listed?.name.orEmpty(),
+                kind = listed?.kind ?: AudioOutputKind.OTHER,
+                isActive = true,
+                key = key,
+            )
+    }
 
     override suspend fun loadWaveform(
         mediaId: String,
@@ -1440,6 +1612,7 @@ class MpvPlayerAdapter(
         coroutineScope.launch {
             forEachLiveHandle { it.setAudioDevice(preferredAudioDevice ?: MPV_AUTO_DEVICE) }
             readAudioOutputs()
+            if (_activeOutput.subscriptionCount.value > 0) publishActiveOutput()
         }
     }
 
@@ -1601,6 +1774,112 @@ class MpvPlayerAdapter(
         }
     }
 
+    // ========== LAN cast ==========
+
+    private suspend fun enterRemote(renderer: RemoteRenderer) {
+        val position = cachedPosition
+        if (isCrossfading) commitIncomingAsCurrent()
+        currentLoadJob?.cancel()
+        stopPositionUpdates()
+        cleanupEventListenerInternal()
+        unpinCurrent()
+        currentPlayer?.release()
+        currentPlayer = null
+        currentPlayerIsVideo = false
+        _currentVideoFrames.value = null
+        remote = renderer
+        notifyListeners { onCastStateChanged(GenericCastState(isRemote = true, deviceName = renderer.name)) }
+        currentMediaItem?.let { remoteLoad(renderer, it, position, internalPlayWhenReady) }
+    }
+
+    private fun leaveRemote() {
+        val handBackPaused = RemoteOutputs.handBackPaused
+        RemoteOutputs.handBackPaused = false
+        val position = currentPosition
+        val leaving = remote
+        when {
+            handBackPaused -> internalPlayWhenReady = false
+            leaving?.resumeLocalOnError == true -> internalPlayWhenReady = true
+            leaving?.status?.value?.error != null -> internalPlayWhenReady = false
+        }
+        remote = null
+        remoteLoading = false
+        currentLoadJob?.cancel()
+        notifyListeners { onCastStateChanged(GenericCastState.NOT_CASTING) }
+        // Back on this computer where the receiver was, playing or paused as it was.
+        if (localCurrentMediaItemIndex in playlist.indices) {
+            loadAndPlayTrackInternal(localCurrentMediaItemIndex, position, internalPlayWhenReady)
+        }
+    }
+
+    private fun remoteLoad(
+        renderer: RemoteRenderer,
+        mediaItem: GenericMediaItem,
+        positionMs: Long,
+        shouldPlay: Boolean,
+    ) {
+        remoteEndHandled = false
+        remoteLoading = true
+        // Only ever raised here: prepare() asks with false, and must not undo a Play given meanwhile.
+        if (shouldPlay) internalPlayWhenReady = true
+        cachedPosition = positionMs
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        transitionToState(InternalState.PREPARING)
+        notifyListeners { onMediaItemTransition(mediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
+        currentLoadJob =
+            coroutineScope.launch {
+                renderer.load(mediaItem.toRemoteMedia(), positionMs, internalPlayWhenReady)
+                if (remote === renderer) {
+                    remoteLoading = false
+                    // Play or Pause given while the track was handed over.
+                    val status = renderer.status.value
+                    if (status.error == null && status.playing != internalPlayWhenReady) {
+                        runCatching { if (internalPlayWhenReady) renderer.play() else renderer.pause() }
+                    }
+                    onRemoteStatus(renderer, renderer.status.value)
+                }
+            }
+    }
+
+    private fun onRemoteStatus(
+        renderer: RemoteRenderer,
+        status: RemoteStatus,
+    ) {
+        if (remote !== renderer || remoteLoading) return
+        // A receiver that failed hands back paused.
+        if (status.error != null) {
+            internalPlayWhenReady = false
+            return
+        }
+        // Paused or resumed on the receiver itself: the handback follows what it last reported.
+        if (!status.buffering) internalPlayWhenReady = status.playing
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        cachedPosition = status.positionMs
+        if (status.durationMs > 0) cachedDuration = status.durationMs
+        when {
+            status.buffering -> transitionToState(InternalState.PREPARING)
+            status.playing -> transitionToState(InternalState.PLAYING)
+            internalState != InternalState.ENDED -> transitionToState(InternalState.PAUSED)
+        }
+        // PAUSED does not end the loading PREPARING started (only READY and PLAYING do).
+        if (!status.buffering && cachedIsLoading) {
+            cachedIsLoading = false
+            notifyListeners { onIsLoadingChanged(false) }
+        }
+        if (status.finished && !remoteEndHandled) {
+            remoteEndHandled = true
+            when {
+                internalRepeatMode == PlayerConstants.REPEAT_MODE_ONE ->
+                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                hasNextMediaItem() -> {
+                    internalPlayWhenReady = true
+                    seekTo(getNextMediaItemIndex(), 0)
+                }
+                else -> transitionToState(InternalState.ENDED)
+            }
+        }
+    }
+
     /**
      * Load and play track - MUST run on coroutineScope
      */
@@ -1619,6 +1898,10 @@ class MpvPlayerAdapter(
         val startPositionMs = if (requestedStartMs > 0L) requestedStartMs else spokenStartMs
 
         currentLoadJob?.cancel()
+        remote?.let { renderer ->
+            remoteLoad(renderer, mediaItem, startPositionMs, shouldPlay)
+            return
+        }
 
         currentLoadJob =
             coroutineScope.launch {
@@ -1753,8 +2036,11 @@ class MpvPlayerAdapter(
      * always resolves to a single audio URL and never opens a video stream.
      */
     private fun buildPlaybackUrl(source: PlayableSource): String {
-        val audioSlave = source.audioSlaveUrl
-        return if (audioSlave != null) buildEdlUrl(source.url, audioSlave) else source.url
+        // Through StreamRelay while a proxy, Secure DNS or "Downloaded music only" is set; it rewrites
+        // a live playlist so its segments come through it as well.
+        val url = StreamRelay.wrap(source.url)
+        val audioSlave = source.audioSlaveUrl?.let { StreamRelay.wrap(it) }
+        return if (audioSlave != null) buildEdlUrl(url, audioSlave) else url
     }
 
     /**
@@ -2067,6 +2353,7 @@ class MpvPlayerAdapter(
         val shouldCrossfade =
             crossfadeEnabled &&
                 !crossfadeSuppressed &&
+                !crossfadeHeldBySleepTimer &&
                 // Repeat One loops this track through the branch below instead of fading into the next.
                 internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE &&
                 hasNextMediaItem() &&
@@ -2217,6 +2504,8 @@ class MpvPlayerAdapter(
                     // screen (the "black video until next/prev" bug).
                     localCurrentMediaItemIndex = nextIndex
                     unpinCurrent()
+                    // The incoming track's length, 0 until mpv knows it; the outgoing one must not stand in for it.
+                    cachedDuration = nextPlayer.length.coerceAtLeast(0L)
                     _currentVideoFrames.value = nextPlayer.videoFrames
                     notifyListeners {
                         onMediaItemTransition(
@@ -3049,6 +3338,7 @@ class MpvPlayerAdapter(
                             // crossfade during queue restore.
                             if (crossfadeEnabled &&
                                 !crossfadeSuppressed &&
+                                !crossfadeHeldBySleepTimer &&
                                 internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE &&
                                 !isCrossfading &&
                                 internalPlayWhenReady &&
@@ -3557,6 +3847,14 @@ class MpvPlayerAdapter(
 
 private const val MPV_AUTO_DEVICE = "auto"
 
+/** What an output is stored under when the system cannot say which device is its default. */
+private const val DEFAULT_OUTPUT_KEY = "default"
+private const val ACTIVE_OUTPUT_POLL_MS = 2_000L
+
+/** The system's own id of an mpv device: its name without the driver in front, which is mpv's business. */
+private fun audioOutputKey(mpvDevice: String): String =
+    if (mpvDevice == MPV_AUTO_DEVICE) DEFAULT_OUTPUT_KEY else mpvDevice.substringAfter('/')
+
 // The lyrics background's bass: how long a failed load waits (a failed decode re-runs the whole
 // track), and how many tracks stay in memory.
 private const val BASS_RETRY_MS = 30_000L
@@ -3590,6 +3888,7 @@ internal fun parseAudioOutputs(
                 // mpv says nothing about what a device is, so the type is left open.
                 kind = AudioOutputKind.OTHER,
                 isActive = name == active,
+                key = audioOutputKey(name),
             )
         }
     val systemDefault =
@@ -3598,6 +3897,7 @@ internal fun parseAudioOutputs(
             name = "",
             kind = AudioOutputKind.DEVICE_SPEAKER,
             isActive = active == MPV_AUTO_DEVICE || devices.none { it.isActive },
+            key = audioOutputKey(MPV_AUTO_DEVICE),
         )
     return listOf(systemDefault) + devices
 }

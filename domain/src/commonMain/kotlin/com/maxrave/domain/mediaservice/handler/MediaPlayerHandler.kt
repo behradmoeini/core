@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.handler
 
 import com.maxrave.domain.data.entities.NewFormatEntity
@@ -49,7 +68,19 @@ interface MediaPlayerHandler {
     // Sleep timer
     fun sleepStart(minutes: Int)
 
+    /** Stops at the end of the [count]th song, the one playing now being the first. A song skipped counts. */
+    fun sleepAfterSongs(count: Int)
+
+    /** Stops after the last song of the queue: no radio is added to it and Repeat all does not start it over. */
+    fun sleepAtQueueEnd()
+
     fun sleepStop()
+
+    /** The user asked for [videoId] itself, outside [loadMediaItem]: "Skip disliked songs" lets it play. */
+    fun onSongChosen(videoId: String)
+
+    /** The user disliked [videoId] by hand: "Skip disliked songs" may now leave it even if they picked it themselves. */
+    fun onSongDisliked(videoId: String)
 
     // Media management
     fun removeMediaItem(position: Int)
@@ -274,9 +305,12 @@ data class NowPlayingTrackState(
     }
 }
 
+/** One of three timers runs at a time: [timeRemaining] minutes, [songsLeft] songs (the playing one included), or [atQueueEnd]. */
 data class SleepTimerState(
     val isDone: Boolean,
     val timeRemaining: Int,
+    val songsLeft: Int = 0,
+    val atQueueEnd: Boolean = false,
 )
 
 data class QueueData(
@@ -385,6 +419,9 @@ sealed class ToastType(
 
     /** There is no network and the song is not on the device; it plays once the network is back. */
     data object WaitingForNetwork : ToastType()
+
+    /** Downloaded music only is on and the track asked for is not downloaded. */
+    data object NotDownloaded : ToastType()
 
     /** Playback stopped because [title] could not be played. */
     data class PlayerError(

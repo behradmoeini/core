@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.repository
 
 import com.maxrave.data.mapping.toHomeContent
@@ -6,6 +25,8 @@ import com.maxrave.data.parser.parseGenreObject
 import com.maxrave.data.parser.parseMixedContent
 import com.maxrave.data.parser.parseMoodsMomentObject
 import com.maxrave.data.parser.parseNewRelease
+import com.maxrave.domain.data.model.blocked.blocksCard
+import com.maxrave.domain.data.model.blocked.withoutBlocked
 import com.maxrave.domain.data.model.home.BrowsePage
 import com.maxrave.domain.data.model.home.HomeItem
 import com.maxrave.domain.data.model.home.chart.Chart
@@ -17,6 +38,7 @@ import com.maxrave.domain.data.model.mood.moodmoments.MoodsMomentObject
 import com.maxrave.domain.data.model.radiobuilder.RadioBuilder
 import com.maxrave.domain.data.model.radiobuilder.RadioSeed
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.repository.BlockedContentRepository
 import com.maxrave.domain.repository.HomeRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
@@ -55,6 +77,7 @@ private const val MOOD_ARTWORK_TTL_MILLIS = 7L * 24 * 60 * 60 * 1000
 internal class HomeRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
     private val youTube: YouTube,
+    private val blockedContentRepository: BlockedContentRepository,
 ) : HomeRepository {
     /**
      * Same posture as the Room converters: a cache written by an older build must not crash the
@@ -208,7 +231,7 @@ internal class HomeRepositoryImpl(
 //                        }
                         Logger.d("Repository", "List size: ${list.size}")
                         val background = result.background?.musicThumbnailRenderer?.getThumbnailUrl()
-                        emit(Resource.Success(Triple(continueParam, list.toList(), background)))
+                        emit(Resource.Success(Triple(continueParam, list.toList().withoutBlocked(blockedContentRepository.blocked.first()), background)))
                     }.onFailure { error ->
                         emit(Resource.Error<Triple<String?, List<HomeItem>, String?>>(error.message.toString()))
                     }
@@ -240,7 +263,7 @@ internal class HomeRepositoryImpl(
                         viewString,
                         songString,
                     )
-                emit(Resource.Success(newContinueParam to list))
+                emit(Resource.Success(newContinueParam to list.withoutBlocked(blockedContentRepository.blocked.first())))
             }.onFailure {
                 emit(Resource.Error<Pair<String?, List<HomeItem>>>(it.message.toString()))
             }
@@ -254,7 +277,11 @@ internal class HomeRepositoryImpl(
             youTube
                 .newRelease()
                 .onSuccess { result ->
-                    emit(Resource.Success<List<HomeItem>>(parseNewRelease(result, newReleaseString, musicVideoString)))
+                    emit(
+                        Resource.Success<List<HomeItem>>(
+                            parseNewRelease(result, newReleaseString, musicVideoString).withoutBlocked(blockedContentRepository.blocked.first()),
+                        ),
+                    )
                 }.onFailure { error ->
                     emit(Resource.Error<List<HomeItem>>(error.message.toString()))
                 }
@@ -418,6 +445,7 @@ internal class HomeRepositoryImpl(
             youTube
                 .browse(browseId = browseId, params = params, songString = songString)
                 .onSuccess { result ->
+                    val blocked = blockedContentRepository.blocked.first()
                     emit(
                         Resource.Success(
                             BrowsePage(
@@ -426,7 +454,8 @@ internal class HomeRepositoryImpl(
                                     result.items
                                         .flatMap { it.items }
                                         .distinctBy { it.id }
-                                        .map { it.toHomeContent() },
+                                        .map { it.toHomeContent() }
+                                        .filterNot { blocked.blocksCard(it) },
                                 moods =
                                     result.items.flatMap { it.moods }.map { item ->
                                         MoodItem(

@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.media3.service.callback
 
 import kotlinx.coroutines.flow.firstOrNull
@@ -5,6 +24,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.annotation.DrawableRes
 import androidx.core.net.toUri
 import androidx.media3.common.C
@@ -31,15 +51,20 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import com.maxrave.common.Config
 import com.maxrave.common.MEDIA_CUSTOM_COMMAND
+import com.maxrave.domain.data.entities.CarPinSource
+import com.maxrave.domain.data.entities.CarPinnedPlaylistEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.home.HomeItem
+import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
+import com.maxrave.domain.manager.CarPrefs
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.mediaservice.handler.PlayerEvent
 import com.maxrave.domain.mediaservice.handler.PlaylistType
 import com.maxrave.domain.mediaservice.handler.QueueData
 import com.maxrave.domain.mediaservice.handler.ToastType
+import com.maxrave.domain.repository.CarRepository
 import com.maxrave.domain.repository.HomeRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.PlaylistRepository
@@ -47,14 +72,17 @@ import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.FilterState
+import com.maxrave.domain.utils.LocalResource
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.connectArtists
+import com.maxrave.domain.utils.isRadioQueueId
 import com.maxrave.domain.utils.toArrayListTrack
 import com.maxrave.domain.utils.toListName
 import com.maxrave.domain.utils.toListTrack
 import com.maxrave.domain.utils.toPlaylistEntity
 import com.maxrave.domain.utils.toSongEntity
 import com.maxrave.domain.utils.toTrack
+import com.maxrave.domain.utils.trackMatchScore
 import com.maxrave.logger.Logger
 import com.maxrave.media3.R
 import com.maxrave.media3.extension.toMediaItem
@@ -82,6 +110,7 @@ internal class SimpleMediaSessionCallback(
     private val homeRepository: HomeRepository,
     private val streamRepository: StreamRepository,
     private val dataStoreManager: DataStoreManager,
+    private val carRepository: CarRepository,
 ) : MediaLibrarySession.Callback {
     var toggleLike: () -> Unit = {
         mediaPlayerHandler.toggleLike()
@@ -125,6 +154,8 @@ internal class SimpleMediaSessionCallback(
                 .add(SessionCommand(MEDIA_CUSTOM_COMMAND.SKIP_BACK, Bundle()))
                 .add(SessionCommand(MEDIA_CUSTOM_COMMAND.SKIP_FORWARD, Bundle()))
                 .add(SessionCommand(MEDIA_CUSTOM_COMMAND.GET_PLATFORM_TOKEN, Bundle()))
+                // Changes a playlist (and its YouTube copy): only the app's own car screens may send it.
+                .apply { if (controller.packageName == context.packageName) add(SessionCommand(MEDIA_CUSTOM_COMMAND.QUICK_ADD, Bundle())) }
                 .build()
         return MediaSession.ConnectionResult
             .AcceptedResultBuilder(session)
@@ -176,13 +207,18 @@ internal class SimpleMediaSessionCallback(
             }
 
             MEDIA_CUSTOM_COMMAND.REPEAT -> {
-                session.player.repeatMode =
-                    when (session.player.repeatMode) {
-                        ExoPlayer.REPEAT_MODE_OFF -> ExoPlayer.REPEAT_MODE_ONE
-                        ExoPlayer.REPEAT_MODE_ONE -> ExoPlayer.REPEAT_MODE_ALL
-                        ExoPlayer.REPEAT_MODE_ALL -> ExoPlayer.REPEAT_MODE_OFF
-                        else -> ExoPlayer.REPEAT_MODE_OFF
-                    }
+                if (session.player.isCommandAvailable(Player.COMMAND_SET_REPEAT_MODE)) {
+                    session.player.repeatMode =
+                        when (session.player.repeatMode) {
+                            ExoPlayer.REPEAT_MODE_OFF -> ExoPlayer.REPEAT_MODE_ONE
+                            ExoPlayer.REPEAT_MODE_ONE -> ExoPlayer.REPEAT_MODE_ALL
+                            ExoPlayer.REPEAT_MODE_ALL -> ExoPlayer.REPEAT_MODE_OFF
+                            else -> ExoPlayer.REPEAT_MODE_OFF
+                        }
+                } else {
+                    // The LAN receiver's session player has no repeat command; the handler owns the queue's repeat state.
+                    scope.launch { mediaPlayerHandler.onPlayerEvent(PlayerEvent.Repeat) }
+                }
             }
 
             MEDIA_CUSTOM_COMMAND.RADIO -> {
@@ -201,6 +237,14 @@ internal class SimpleMediaSessionCallback(
 
             MEDIA_CUSTOM_COMMAND.SKIP_FORWARD -> {
                 scope.launch { mediaPlayerHandler.onPlayerEvent(PlayerEvent.Forward) }
+            }
+
+            MEDIA_CUSTOM_COMMAND.QUICK_ADD -> {
+                if (controller.packageName != context.packageName) {
+                    return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+                }
+                val mediaId = session.player.currentMediaItem?.mediaId
+                return scope.future { quickAdd(mediaId) }
             }
 
             MEDIA_CUSTOM_COMMAND.GET_PLATFORM_TOKEN -> {
@@ -237,8 +281,8 @@ internal class SimpleMediaSessionCallback(
      * The queue is loaded through [MediaPlayerHandler] instead of being handed back to Media3.
      * The session player is a single-item delegate in front of `CrossfadeExoPlayerAdapter`,
      * which owns the real playlist, so a playlist pushed in through `setMediaItems` here would
-     * desync the two. Returning an empty list with [C.INDEX_UNSET] leaves the player alone -
-     * the same contract [onSetMediaItems] already relies on for Android Auto.
+     * desync the two. The playback resumption reply returns no media items while the player is
+     * still empty.
      *
      * Ordering matters: Media3 runs its own success handling inline the moment this future
      * completes, so the restore is deliberately started on a later main-thread message. Priming
@@ -395,7 +439,22 @@ internal class SimpleMediaSessionCallback(
             return@future LibraryResult.ofItemList(
                 when (parentId) {
                     ROOT -> {
-                        listOf(
+                        val pinned =
+                            if (carRepository.pinnedPlaylists.first().isEmpty()) {
+                                emptyList()
+                            } else {
+                                listOf(
+                                    browsableMediaItem(
+                                        PINNED,
+                                        context.getString(R.string.pinned),
+                                        null,
+                                        drawableUri(R.drawable.baseline_playlist_add_24),
+                                        MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
+                                    ),
+                                )
+                            }
+                        pinned +
+                            listOf(
                             browsableMediaItem(
                                 HOME,
                                 context.getString(R.string.home),
@@ -432,6 +491,26 @@ internal class SimpleMediaSessionCallback(
                                 MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS,
                             ),
                         )
+                    }
+
+                    PINNED -> {
+                        // Tapping a pin plays it (a radio loads more as it goes), as the settings page says.
+                        carRepository.pinnedPlaylists.first().map { pin ->
+                            MediaItem
+                                .Builder()
+                                .setMediaId("$PINNED/${pin.pinKey}/$PLAY_ALL")
+                                .setMediaMetadata(
+                                    MediaMetadata
+                                        .Builder()
+                                        .setTitle(pin.title)
+                                        .setArtworkUri(pin.thumbnail?.toUri())
+                                        .setIsPlayable(true)
+                                        .setIsBrowsable(false)
+                                        .setMediaType(
+                                            if (pin.source == CarPinSource.RADIO.name) MediaMetadata.MEDIA_TYPE_RADIO_STATION else MediaMetadata.MEDIA_TYPE_PLAYLIST,
+                                        ).build(),
+                                ).build()
+                        }
                     }
 
                     SONG -> {
@@ -577,6 +656,12 @@ internal class SimpleMediaSessionCallback(
                                 }
                             }
 
+                            parentId.startsWith("$PINNED/") -> {
+                                val pin = pinned(parentId.split("/").getOrNull(1))
+                                val songs = pin?.let { pinnedSongs(it) }?.second.orEmpty()
+                                withPlayAll(parentId, songs.map { it.toMediaItem(parentId) })
+                            }
+
                             parentId.startsWith("$PLAYLIST/") -> {
                                 val playlistId = parentId.split("/").getOrNull(1)
                                 Logger.d(TAG, "onGetChildren: local playlist $playlistId")
@@ -609,13 +694,10 @@ internal class SimpleMediaSessionCallback(
         }
 
     /**
-     * Something tapped in the car. The queue is loaded through [MediaPlayerHandler], and the session
-     * gets an empty item list back, as it always has. When nothing could be found to play, the
-     * future fails instead: Media3 then leaves the player alone (the legacy Android Auto path drops
-     * the request, newer controllers get ERROR_UNKNOWN). Media3 applies even an empty list to the
-     * player, and for that case it cleared the playlist under a player still in use: the FOSS build
-     * kept playing the previous song, the Full build crashed in CastPlayer with "Empty playlist only
-     * allowed in STATE_IDLE or STATE_ENDED" (Sentry ANDROID-EER).
+     * Something tapped in the car, or asked for by voice ([playFromVoice]). [MediaPlayerHandler]
+     * owns and starts the queue. Cancel the session's follow-up when it was handled: Media3 reports
+     * the operation as skipped and leaves the handler's queue alone. A successful empty list would
+     * still be applied to the active player, clearing the item the handler just loaded.
      */
     @UnstableApi
     override fun onSetMediaItems(
@@ -625,13 +707,19 @@ internal class SimpleMediaSessionCallback(
         startIndex: Int,
         startPositionMs: Long,
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-        val mediaId = mediaItems.firstOrNull()?.mediaId
-        val spokenQuery = mediaItems.firstOrNull()?.requestMetadata?.searchQuery
+        val item = mediaItems.firstOrNull()
+        val mediaId = item?.mediaId
+        // "Play X" said to the assistant arrives as an item with no media id and no link, only words.
+        val spoken = item?.requestMetadata?.takeIf { mediaId.isNullOrEmpty() && it.mediaUri == null }
         return Futures.transformAsync(
-            scope.future { if (if (spokenQuery.isNullOrBlank()) playFromCar(mediaId) else playSpoken(spokenQuery)) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null },
-            { result ->
-                result?.let { Futures.immediateFuture(it) } ?: run {
-                    Logger.w(TAG, "onSetMediaItems: nothing to play for $mediaId")
+            scope.future {
+                if (spoken != null) playFromVoice(spoken) else playFromCar(mediaId)
+            },
+            { handled ->
+                if (handled) {
+                    Futures.immediateCancelledFuture<MediaSession.MediaItemsWithStartPosition>()
+                } else {
+                    Logger.w(TAG, "onSetMediaItems: nothing loaded for $mediaId")
                     Futures.immediateFailedFuture<MediaSession.MediaItemsWithStartPosition>(IllegalStateException("Nothing to play for $mediaId"))
                 }
             },
@@ -639,16 +727,52 @@ internal class SimpleMediaSessionCallback(
         )
     }
 
-    /** "Play … on Listen", said to the Assistant or the car: the best song for the words, then its radio. */
-    private suspend fun playSpoken(query: String): Boolean {
+    /**
+     * Plays what the user asked the car's assistant (Gemini) for: a playlist of theirs when the words are
+     * its name, otherwise the song that matches best, as its radio. Nothing named ("play music") resumes
+     * the queue, or plays Favorites when there is none to resume.
+     */
+    private suspend fun playFromVoice(request: MediaItem.RequestMetadata): Boolean {
+        val query = request.searchQuery.orEmpty().trim()
+
+        fun extra(key: String) = request.extras?.getString(key)?.ifBlank { null }
+
+        Logger.i(TAG, "Voice request: \"$query\", extras ${request.extras?.keySet()}")
+        if (query.isEmpty()) {
+            scope.launch {
+                if (!mediaPlayerHandler.restoreQueueAndPlay()) playFromCar("$FAVORITE/$PLAY_ALL")
+            }
+            // Not a success: Media3 would then apply its empty list over the queue being resumed.
+            return false
+        }
+
+        val name = extra(MediaStore.EXTRA_MEDIA_PLAYLIST) ?: query
+        val playlist =
+            when {
+                name.equals(context.getString(R.string.favorites), ignoreCase = true) -> FAVORITE
+                name.equals(context.getString(R.string.downloaded), ignoreCase = true) -> DOWNLOADED
+                else ->
+                    localPlaylistRepository
+                        .getAllLocalPlaylists()
+                        .first()
+                        .firstOrNull { it.title.equals(name, ignoreCase = true) }
+                        ?.let { "$PLAYLIST/${it.id}" }
+            }
+        // An empty playlist plays nothing, so the words are then searched as a song.
+        if (playlist != null && playFromCar("$playlist/$PLAY_ALL")) return true
+
+        val tracks = searchRepository.getSearchDataSong(query).lastOrNull()?.data?.toListTrack().orEmpty()
+        val title = extra(MediaStore.EXTRA_MEDIA_TITLE)
+        val artists = listOfNotNull(extra(MediaStore.EXTRA_MEDIA_ARTIST))
         val track =
-            searchRepository
-                .getSearchDataSong(query)
-                .firstOrNull { it.data != null || it is Resource.Error<*> }
-                ?.data
-                ?.firstOrNull()
-                ?.toTrack() ?: return false
-        return playRadio(track)
+            if (title == null) {
+                // The words may hold the artist too ("Hotel California Eagles"), and matching those against
+                // titles favours covers that name the original artist. YouTube's own first result is better.
+                tracks.firstOrNull()
+            } else {
+                tracks.maxByOrNull { trackMatchScore(title, artists, it.title, it.artists.toListName()) }
+            }
+        return playRadio(track ?: return false)
     }
 
     /** Loads the queue for [mediaId], a path built by [onGetChildren] or [onGetSearchResult]; false when there is nothing to play. */
@@ -675,6 +799,14 @@ internal class SimpleMediaSessionCallback(
                 val (title, songs) = localPlaylistSongs(playlistId) ?: return false
                 Logger.d(TAG, "onSetMediaItems playlistId: $playlistId, songs: ${songs.size}")
                 playList(songs, songId, playlistId, "${context.getString(R.string.playlists)} \"$title\"")
+            }
+
+            PINNED -> {
+                val pin = pinned(path.getOrNull(1)) ?: return false
+                val songId = path.getOrNull(2) ?: return false
+                if (pin.source == CarPinSource.RADIO.name) return playPinnedRadio(pin)
+                val (playlistId, songs) = pinnedSongs(pin) ?: return false
+                playList(songs, songId, playlistId, pin.title)
             }
 
             HOME -> {
@@ -740,6 +872,96 @@ internal class SimpleMediaSessionCallback(
                 false
             }
         }
+    }
+
+    private suspend fun pinned(pinKey: String?): CarPinnedPlaylistEntity? =
+        pinKey?.let { key -> carRepository.pinnedPlaylists.first().firstOrNull { it.pinKey == key } }
+
+    /**
+     * A pinned list's queue id and songs, in the order the app plays it. A saved YouTube playlist whose
+     * songs were never stored (saved from its card, never opened) is fetched whole first.
+     */
+    private suspend fun pinnedSongs(pin: CarPinnedPlaylistEntity): Pair<String?, List<SongEntity>>? =
+        when (pin.source) {
+            CarPinSource.LOCAL.name -> localPlaylistSongs(pin.id)?.let { pin.id to it.second }
+            CarPinSource.FAVORITE.name -> null to songRepository.getLikedSongs().first()
+            CarPinSource.DOWNLOADED.name -> null to songRepository.getDownloadedSongs().first().orEmpty()
+            CarPinSource.MOST_PLAYED.name -> null to songRepository.getMostPlayedSongs().first()
+            CarPinSource.YOUTUBE.name -> {
+                // The whole playlist from YouTube first: the stored copy may hold only the first page the
+                // playlist screen loaded. Offline, the stored copy is what there is.
+                val browse = playlistRepository.getFullPlaylistData(pin.id, context.getString(R.string.view_count)).lastOrNull()?.data
+                browse?.tracks?.forEach { songRepository.insertSong(it.toSongEntity()).first() }
+                // A fetch that lost a later page returns the pages it got, so the stored copy wins only
+                // when the fetch is a strict prefix of it; any other difference is YouTube's own edit.
+                // shortcut: songs removed from the end on YouTube keep playing until the fetch differs elsewhere.
+                val fetched = browse?.tracks?.map { it.videoId }.orEmpty()
+                val stored = playlistRepository.getPlaylist(pin.id).first()?.tracks.orEmpty()
+                val truncated = fetched.size < stored.size && stored.subList(0, fetched.size) == fetched
+                val tracks = if (truncated) stored else fetched.ifEmpty { stored }
+                if (tracks.isNullOrEmpty()) {
+                    null
+                } else {
+                    // getSongsByListVideoId answers in table order; the playlist's own order is kept.
+                    val byId = songRepository.getSongsByListVideoId(tracks).first().associateBy { it.videoId }
+                    pin.id to tracks.mapNotNull { byId[it] }
+                }
+            }
+            else -> null
+        }
+
+    /** A pinned radio, played the way the app plays a radio card: its first page, then Endless queue loads more. */
+    private suspend fun playPinnedRadio(pin: CarPinnedPlaylistEntity): Boolean {
+        val endpoint = YouTubeWatchEndpoint(playlistId = pin.id)
+        val result = songRepository.getRadioFromEndpoint(endpoint).lastOrNull()
+        val tracks = result?.data?.first
+        if (result !is Resource.Success || tracks.isNullOrEmpty()) return false
+        val first = tracks.first()
+        if (!allowed(first)) return false
+        val isRadio = pin.id.isRadioQueueId()
+        mediaPlayerHandler.setQueueData(
+            QueueData.Data(
+                listTracks = tracks.toCollection(arrayListOf()),
+                firstPlayedTrack = first,
+                playlistId = pin.id,
+                playlistName = pin.title,
+                playlistType = if (isRadio) PlaylistType.RADIO else PlaylistType.PLAYLIST,
+                continuation = result.data?.second,
+            ),
+        )
+        mediaPlayerHandler.loadMediaItem(first, if (isRadio) Config.RADIO_CLICK else Config.PLAYLIST_CLICK, 0)
+        return true
+    }
+
+    /**
+     * The car's Quick add: puts the playing song in the local playlist picked in Settings. The reply's
+     * [MEDIA_CUSTOM_COMMAND.KEY_MESSAGE] is what the car shows.
+     */
+    private suspend fun quickAdd(mediaId: String?): SessionResult {
+        fun reply(
+            code: Int,
+            message: String,
+        ) = SessionResult(code, Bundle().apply { putString(MEDIA_CUSTOM_COMMAND.KEY_MESSAGE, message) })
+
+        val playlistId =
+            dataStoreManager.getString(CarPrefs.QUICK_ADD_PLAYLIST).first()?.toLongOrNull()
+                ?: return reply(SessionError.ERROR_INVALID_STATE, context.getString(R.string.quick_add_not_set))
+        val playlist =
+            localPlaylistRepository.getLocalPlaylist(playlistId).lastOrNull()?.data
+                ?: return reply(SessionError.ERROR_INVALID_STATE, context.getString(R.string.quick_add_not_set))
+        val song =
+            mediaId?.let { songRepository.getSongById(it).first() }
+                ?: return reply(SessionError.ERROR_INVALID_STATE, context.getString(R.string.nothing_playing))
+        val done = context.getString(R.string.quick_add_done, playlist.title)
+        val failed = context.getString(R.string.quick_add_failed)
+        // Collected to the end: the YouTube sync of a linked playlist runs after the local add, and its
+        // failure does not undo the song added here.
+        var added = false
+        localPlaylistRepository.addTrackToLocalPlaylist(playlistId, song, done, done, failed).collect {
+            if (it is LocalResource.Success) added = true
+        }
+        Logger.i(TAG, "Quick add to playlist $playlistId: added=$added")
+        return if (added) reply(SessionResult.RESULT_SUCCESS, done) else reply(SessionError.ERROR_UNKNOWN, failed)
     }
 
     /**
@@ -936,6 +1158,7 @@ internal class SimpleMediaSessionCallback(
         const val PLAYLIST = "playlist"
         const val FAVORITE = "favorite"
         const val DOWNLOADED = "downloaded"
+        const val PINNED = "pinned"
 
         /** Last segment of a "Play all" item's media id; a YouTube video id is 11 characters, so none is this. */
         const val PLAY_ALL = "play_all"

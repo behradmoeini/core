@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package org.simpmusic.aiservice
 
 import com.aallam.openai.api.exception.OpenAIAPIException
@@ -5,7 +24,9 @@ import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.data.model.taste.TasteException
 import com.maxrave.domain.data.model.taste.TasteInput
 import com.maxrave.domain.data.model.taste.TasteReading
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.seconds
 
 class AiClient {
     private var aiService: AiService? = null
@@ -37,10 +58,14 @@ class AiClient {
 
     private fun rebuildAiService() {
         aiService =
-            if (apiKey != null) {
+            if (host == AIHost.KILO) {
+                // Keyless free tier only. Picking Kilo in Settings clears the shared key and sets its model;
+                // pinning both here also covers a key that comes back with a restored backup.
+                AiService(aiHost = host, apiKey = "")
+            } else if (apiKey != null) {
                 AiService(
                     aiHost = host,
-                    apiKey = apiKey!!,
+                    apiKey = apiKey.orEmpty(),
                     customModelId = customModelId,
                     customBaseUrl = customBaseUrl,
                     customHeaders = customHeaders,
@@ -77,7 +102,12 @@ class AiClient {
     suspend fun listModels(): Result<List<String>> {
         val service = aiService ?: return Result.failure(IllegalStateException("AI service is not initialized. Please set host and apiKey."))
         return try {
-            Result.success(service.listModels())
+            // The client only bounds socket reads (2 min) and nothing else, so a request that never
+            // connects kept the picker loading for good. withTimeoutOrNull, not withTimeout: its
+            // TimeoutCancellationException is a CancellationException and would be rethrown below.
+            withTimeoutOrNull(MODEL_LIST_TIMEOUT) { service.listModels() }
+                ?.let { Result.success(it) }
+                ?: Result.failure(IllegalStateException("No model list within $MODEL_LIST_TIMEOUT"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -93,6 +123,9 @@ class AiClient {
      * above never see this library's own exception types.
      */
     suspend fun describeTaste(input: TasteInput): Result<TasteReading> {
+        // The taste prompt carries listening history, and Kilo's keyless free tier may route to
+        // providers that log prompts (kilo.ai/docs), so it only ever goes out under the user's own key.
+        if (apiKey.isNullOrEmpty() || host == AIHost.KILO) return Result.failure(TasteException(TasteException.Kind.NOT_CONFIGURED))
         val service = aiService ?: return Result.failure(TasteException(TasteException.Kind.NOT_CONFIGURED))
         return try {
             Result.success(service.describeTaste(input))
@@ -111,5 +144,8 @@ class AiClient {
     private companion object {
         /** Bad request, bad key, no access, unknown model: retrying cannot help, Settings can. */
         val REJECTED_STATUS = setOf(400, 401, 403, 404)
+
+        /** Past this the picker gives up on the list and asks for the ID to be typed. */
+        val MODEL_LIST_TIMEOUT = 15.seconds
     }
 }

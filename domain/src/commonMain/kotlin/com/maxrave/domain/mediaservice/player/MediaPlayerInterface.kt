@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.player
 
 import com.maxrave.domain.data.player.AudioEffects
@@ -171,6 +190,15 @@ interface MediaPlayerInterface {
         set(_) {}
 
     /**
+     * Holds crossfade off while the sleep timer waits for the end of the track playing: a fade would
+     * bring the next one in, for up to 45 seconds with AutoMix, ahead of the stop. A flag of its own,
+     * because Listen Together writes [crossfadeSuppressed] whenever a room opens or closes.
+     */
+    var crossfadeHeldBySleepTimer: Boolean
+        get() = false
+        set(value) {}
+
+    /**
      * `mediaId`s of the tracks that came from the album currently loaded in the queue, or empty
      * when the queue is not an album.
      *
@@ -200,9 +228,9 @@ interface MediaPlayerInterface {
     ) = Unit
 
     /**
-     * Apply the delay/echo and reverb effects, or remove them.
+     * Apply the audio effects, or remove them.
      *
-     * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes both —
+     * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes them all —
      * the distinction matters because a backend can then drop the filter out of its chain entirely
      * rather than run a no-op convolution over every buffer.
      *
@@ -232,6 +260,21 @@ interface MediaPlayerInterface {
      */
     val audioOutputs: StateFlow<List<AudioOutput>>
         get() = NO_AUDIO_OUTPUTS
+
+    /**
+     * The output the sound is really leaving by, as the backend confirmed it: what an equalizer curve of
+     * its own hangs on. Null until one is known, which can take until playback starts. Unlike the active
+     * entry of [audioOutputs] it is never a guess.
+     */
+    val activeOutput: StateFlow<AudioOutput?>
+        get() = NO_ACTIVE_OUTPUT
+
+    /**
+     * Whether the computer's own output is muted or turned all the way down, for "Pause when muted"; null when
+     * that cannot be told. Nothing reports a change, so the caller asks again. Only Desktop answers: the Android
+     * and iOS handlers read the device volume themselves.
+     */
+    suspend fun readSystemOutputMuted(): Boolean? = null
 
     /**
      * Route playback to the output with [id], or back to the system's own choice when [id] is null.
@@ -289,4 +332,5 @@ interface MediaPlayerInterface {
 
 // What a backend that cannot list its outputs reports: nothing, and never anything else.
 private val NO_AUDIO_OUTPUTS: StateFlow<List<AudioOutput>> = MutableStateFlow(emptyList())
+private val NO_ACTIVE_OUTPUT: StateFlow<AudioOutput?> = MutableStateFlow(null)
 private val NO_EIGHT_D: StateFlow<Boolean> = MutableStateFlow(false)

@@ -11,6 +11,7 @@
  */
 package com.my.kizzy.remote
 
+import com.maxrave.ktorext.getEngine
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -30,7 +31,7 @@ import kotlinx.serialization.json.Json
  * Modified by Zion Huang
  */
 class ApiService {
-    private val client = HttpClient {
+    private val client = HttpClient(getEngine()) {
         install(ContentNegotiation) {
             json(Json {
                 ignoreUnknownKeys = true
