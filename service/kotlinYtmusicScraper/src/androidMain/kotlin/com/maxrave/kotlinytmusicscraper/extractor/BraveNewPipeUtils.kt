@@ -21,31 +21,48 @@ internal fun List<Pair<Int, String>>.hasRequiredItags(): Boolean {
 private val streamHealthCheckClient: OkHttpClient by lazy {
     OkHttpClient
         .Builder()
+        .callTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 }
 
+/** What a stream address turned out to be worth, see [checkAudioAddress]. */
+internal enum class AddressCheck {
+    GOOD,
+
+    /** Serves the start of the file and refuses the rest. The next address for the same song is usually good. */
+    ONLY_THE_START,
+    REFUSED,
+}
+
 /**
- * Pick one random URL whose itag belongs to [ITAG.AUDIO] or [ITAG.VIDEO] and HEAD it. Returns false
- * when the response code is outside the 200..299 range. We only health-check those URLs because
- * they are the ones the player will actually use; lower-quality extras can stay unverified.
+ * Fork: asks for the whole audio file (headers only) at the address that will be played.
  *
- * A request that got no answer says nothing about the URL, so it counts as good.
+ * Part of the addresses YouTube gives out serve about the first megabyte and answer 403 to anything
+ * past it (measured 2026-12-24: about one song in six, the same address every time it was asked).
+ * The player asks for 5 MB at once, so such a song did not start at all. A short request looks fine,
+ * and so did the check of one stream picked at random, once per ten minutes, that was here before.
+ *
+ * A request that got no answer says nothing about the address, so it counts as good.
  */
-internal fun List<Pair<Int, String>>.headCheckRandomStream(): Boolean {
-    val required = ITAG.AUDIO + ITAG.VIDEO
-    val candidate = this.filter { it.first in required }.randomOrNull() ?: return false
-    return runCatching {
+internal fun List<Pair<Int, String>>.checkAudioAddress(): AddressCheck {
+    val url = (firstOrNull { it.first == ITAG.AUDIO_OPUS_MEDIUM } ?: firstOrNull { it.first in ITAG.AUDIO })?.second ?: return AddressCheck.REFUSED
+    if (answers(url) { head() }) return AddressCheck.GOOD
+    return if (answers(url) { header("Range", "bytes=0-1000") }) AddressCheck.ONLY_THE_START else AddressCheck.REFUSED
+}
+
+private fun answers(
+    url: String,
+    ask: okhttp3.Request.Builder.() -> Unit,
+): Boolean =
+    runCatching {
         val request =
             okhttp3.Request
                 .Builder()
-                .head()
-                .url(candidate.second)
+                .url(url)
+                .apply(ask)
                 .build()
-        streamHealthCheckClient.newCall(request).execute().use { response ->
-            response.code in 200..299
-        }
+        streamHealthCheckClient.newCall(request).execute().use { it.code in 200..299 }
     }.getOrDefault(true)
-}
 
 class BraveNewPipeDownloaderImpl(
     proxy: Proxy?,

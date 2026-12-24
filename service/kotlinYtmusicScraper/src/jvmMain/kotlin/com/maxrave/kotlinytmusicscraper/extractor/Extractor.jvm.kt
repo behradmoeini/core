@@ -15,6 +15,9 @@ private const val TAG = "Extractor"
 private const val LOCAL_TIER = "local"
 private const val REMOTE_TIER = "pipepipe.dev"
 
+/** How many addresses one tier may give for a song when they serve only its start. */
+private const val ADDRESS_TRIES = 3
+
 actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
@@ -103,6 +106,7 @@ actual class Extractor {
     private fun pipePipeStreams(
         videoId: String,
         tier: String,
+        attempt: Int = 1,
     ): List<Pair<Int, String>>? {
         try {
             val streamInfo =
@@ -120,12 +124,15 @@ actual class Extractor {
                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
                 return null
             }
-            if (!pipeResult.headCheckRandomStream()) {
-                Logger.d(TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
+            val check = pipeResult.checkAudioAddress()
+            if (check != AddressCheck.GOOD) {
+                Logger.w(TAG, "PipePipe[$tier] address for $videoId: $check (try $attempt)")
+                // Fork: not the tier's fault, and a new address is usually good.
+                if (check == AddressCheck.ONLY_THE_START && attempt < ADDRESS_TRIES) return pipePipeStreams(videoId, tier, attempt + 1)
                 // A rejected URL is the one symptom of a stale player table: the signature is
                 // well-formed and still wrong, so nothing threw on the way here. Only the on-device
                 // table can go stale, so only that tier is worth invalidating.
-                if (tier == LOCAL_TIER) faradayDecoder.invalidate()
+                if (tier == LOCAL_TIER && check == AddressCheck.REFUSED) faradayDecoder.invalidate()
                 return null
             }
             val label = if (tier == LOCAL_TIER) faradayDecoder.lastOutcomeLabel else REMOTE_TIER

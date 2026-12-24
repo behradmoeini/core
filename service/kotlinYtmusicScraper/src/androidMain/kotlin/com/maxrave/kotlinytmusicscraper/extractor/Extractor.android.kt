@@ -20,6 +20,9 @@ private const val TAG = "Extractor"
 private const val LOCAL_TIER = "local"
 private const val REMOTE_TIER = "pipepipe.dev"
 
+/** How many addresses one tier may give for a song when they serve only its start. */
+private const val ADDRESS_TRIES = 3
+
 /**
  * Fork: whether an extraction tier is worth trying right now.
  *
@@ -30,17 +33,12 @@ private const val REMOTE_TIER = "pipepipe.dev"
  *
  * A failed request does not count: no network is not the tier's fault, and resting a good tier for it
  * made every song slow for minutes after the network came back.
- *
- * A tier whose URL has just passed the check is trusted for [TRUST_MS], which saves each song that
- * round trip. A song asked for again in that time is checked: the player rejected its first URL.
  */
 private class TierHealth(
     private val name: String,
 ) {
     private var failuresInARow = 0
     private var restUntilMs = 0L
-    private var trustedUntilMs = 0L
-    private val taken = HashSet<String>()
 
     @Synchronized
     fun usable(): Boolean = System.currentTimeMillis() >= restUntilMs
@@ -60,17 +58,7 @@ private class TierHealth(
         }
     }
 
-    @Synchronized
-    fun needsCheck(videoId: String): Boolean = !taken.add(videoId) || System.currentTimeMillis() >= trustedUntilMs
-
-    @Synchronized
-    fun checked(good: Boolean) {
-        taken.clear()
-        trustedUntilMs = if (good) System.currentTimeMillis() + TRUST_MS else 0L
-    }
-
     private companion object {
-        const val TRUST_MS = 10 * 60_000L
         const val FAILURES_BEFORE_REST = 2
         const val FIRST_REST_MS = 5 * 60_000L
         const val MAX_REST_MS = 60 * 60_000L
@@ -194,6 +182,7 @@ actual class Extractor {
     private fun pipePipeStreams(
         videoId: String,
         tier: String,
+        attempt: Int = 1,
     ): List<Pair<Int, String>>? {
         val health = if (tier == LOCAL_TIER) localHealth else remoteHealth
         try {
@@ -209,18 +198,17 @@ actual class Extractor {
                 health.report(false)
                 return null
             }
-            if (health.needsCheck(videoId)) {
-                val good = pipeResult.headCheckRandomStream()
-                health.checked(good)
-                if (!good) {
-                    Logger.d(TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
-                    // A rejected URL is the one symptom of a stale player table: the signature is
-                    // well-formed and still wrong, so nothing threw on the way here. Only the on-device
-                    // table can go stale, so only that tier is worth invalidating.
-                    if (tier == LOCAL_TIER) faradayDecoder.invalidate()
-                    health.report(false)
-                    return null
-                }
+            val check = pipeResult.checkAudioAddress()
+            if (check != AddressCheck.GOOD) {
+                Logger.w(TAG, "PipePipe[$tier] address for $videoId: $check (try $attempt)")
+                // Not the tier's fault, and a new address is usually good.
+                if (check == AddressCheck.ONLY_THE_START && attempt < ADDRESS_TRIES) return pipePipeStreams(videoId, tier, attempt + 1)
+                // A rejected URL is the one symptom of a stale player table: the signature is
+                // well-formed and still wrong, so nothing threw on the way here. Only the on-device
+                // table can go stale, so only that tier is worth invalidating.
+                if (tier == LOCAL_TIER && check == AddressCheck.REFUSED) faradayDecoder.invalidate()
+                health.report(false)
+                return null
             }
             health.report(true)
             val label = if (tier == LOCAL_TIER) faradayDecoder.lastOutcomeLabel else REMOTE_TIER

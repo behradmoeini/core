@@ -3221,6 +3221,8 @@ internal class MediaServiceHandlerImpl(
         }
         // Fork: a song changed, so a pending "move on when more arrives" is done or overtaken.
         advanceWhenMore = false
+        // Fork: lists that fill up as they play (NamedSongsPlayer) go by this.
+        _currentSongIndex.value = player.currentMediaItemIndex
         heardMs = 0L
         listenCounted = false
         mediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)?.let { queuedByUser.remove(it) }

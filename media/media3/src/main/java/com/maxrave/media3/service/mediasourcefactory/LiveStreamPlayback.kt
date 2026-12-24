@@ -6,6 +6,7 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import java.io.IOException
@@ -41,7 +42,22 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
 @UnstableApi
 internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-        if (loadErrorInfo.exception.isLiveStreamDetected()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
+        if (loadErrorInfo.exception.isLiveStreamDetected() || loadErrorInfo.exception.isRefusedAddress()) {
+            C.TIME_UNSET
+        } else {
+            super.getRetryDelayMsFor(loadErrorInfo)
+        }
+
+    /**
+     * Fork: YouTube turned this address down, and it will again: the default asked three more times,
+     * four silent seconds, before the player got to fetch a new address. A live stream's segments are
+     * left to the default, which waits for the next one.
+     */
+    private fun Throwable.isRefusedAddress(): Boolean =
+        this is HttpDataSource.InvalidResponseCodeException &&
+            (responseCode == 403 || responseCode == 410) &&
+            dataSpec.uri.host?.endsWith("googlevideo.com") == true &&
+            dataSpec.key != null
 }
 
 /**
