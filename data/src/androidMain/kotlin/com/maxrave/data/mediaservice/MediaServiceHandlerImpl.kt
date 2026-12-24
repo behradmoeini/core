@@ -2714,6 +2714,15 @@ internal class MediaServiceHandlerImpl(
         return original.filterNotNull()
     }
 
+    /** Which queue the last full save wrote, so that [mayBeSaveRecentPosition] notices a newer one. */
+    @Volatile
+    private var savedQueueKey: Int? = null
+
+    private fun queueKey(): Int =
+        queueData.value.data.let { data ->
+            listOf(data.playlistName, data.playlistId, data.continuation, data.listTracks.toList().map { it.videoId }).hashCode()
+        }
+
     override fun mayBeSaveRecentSong(runBlocking: Boolean) {
         val unit =
             suspend {
@@ -2727,6 +2736,7 @@ internal class MediaServiceHandlerImpl(
                         videoId,
                         player.contentPosition,
                     )
+                    savedQueueKey = queueKey()
                     dataStoreManager.setPlaylistFromSaved(queueData.value.data.playlistName ?: "")
                     dataStoreManager.setSavedQueueSource(SavedQueueSource.of(queueData.value.data).encode())
                     Logger.d(
@@ -2758,6 +2768,12 @@ internal class MediaServiceHandlerImpl(
      */
     private fun mayBeSaveRecentPosition() {
         coroutineScope.launch {
+            // A queue started since the last full save goes with its song: saved without it, the next
+            // launch after the system closed the app would put this song in front of the old queue.
+            if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED && queueKey() != savedQueueKey) {
+                mayBeSaveRecentSong()
+                return@launch
+            }
             val videoId = nowPlayingState.value.songEntity?.videoId ?: return@launch
             dataStoreManager.saveRecentSong(videoId, player.contentPosition)
         }
