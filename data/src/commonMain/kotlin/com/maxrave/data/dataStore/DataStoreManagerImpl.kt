@@ -1303,19 +1303,6 @@ internal class DataStoreManagerImpl(
         }
     }
 
-    override val updateChannel =
-        settingsDataStore.data.map { preferences ->
-            preferences[UPDATE_CHANNEL] ?: GITHUB
-        }
-
-    override suspend fun setUpdateChannel(channel: String) {
-        withContext(Dispatchers.IO) {
-            settingsDataStore.edit { settings ->
-                settings[UPDATE_CHANNEL] = channel
-            }
-        }
-    }
-
     // Fork: spoken word has a speed and pitch of its own. Both follow what is loaded now, so the
     // controls set the one being heard and music comes back at the music speed.
     override val playbackSpeed =
@@ -1864,19 +1851,6 @@ internal class DataStoreManagerImpl(
         }
     }
 
-    override val blogNotificationEnabled: Flow<String> =
-        settingsDataStore.data.map { preferences ->
-            preferences[BLOG_NOTIFICATION_ENABLED] ?: TRUE
-        }
-
-    override suspend fun setBlogNotificationEnabled(enabled: Boolean) {
-        withContext(Dispatchers.IO) {
-            settingsDataStore.edit { settings ->
-                settings[BLOG_NOTIFICATION_ENABLED] = if (enabled) TRUE else FALSE
-            }
-        }
-    }
-
     // Auto Backup
     override val autoBackupEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
@@ -2027,7 +2001,6 @@ internal class DataStoreManagerImpl(
         val COMBINE_LOCAL_AND_YOUTUBE_LIKED = stringPreferencesKey("combine_local_and_youtube_liked")
         val SHOULD_SHOW_LOG_IN_REQUIRED_ALERT = stringPreferencesKey("should_show_log_in_required_alert")
         val AUTO_CHECK_FOR_UPDATES = stringPreferencesKey("auto_check_for_updates")
-        val UPDATE_CHANNEL = stringPreferencesKey("update_channel")
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val PITCH = intPreferencesKey("pitch")
         val SPOKEN_PLAYBACK_SPEED = floatPreferencesKey("spoken_playback_speed")
@@ -2069,7 +2042,6 @@ internal class DataStoreManagerImpl(
 
         val LOCAL_TRACKING_ENABLED = stringPreferencesKey("local_tracking_enabled")
 
-        val BLOG_NOTIFICATION_ENABLED = stringPreferencesKey("blog_notification_enabled")
 
         // Auto Backup
         val AUTO_BACKUP_ENABLED = stringPreferencesKey("auto_backup_enabled")

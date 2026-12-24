@@ -1,5 +1,6 @@
 package com.maxrave.data.parser.search
 
+import com.maxrave.domain.utils.videoCredit
 import com.maxrave.domain.data.model.searchResult.SearchOverview
 import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
@@ -35,17 +36,19 @@ private fun YTItem.toResult(): SearchResultType? {
     }
 }
 
-private fun VideoItem.toVideo(): VideosResult =
-    VideosResult(
-        artists = artists.map { Artist(id = it.id, name = it.name) },
+private fun VideoItem.toVideo(): VideosResult {
+    val credit = videoCredit(title, artists.map { Artist(id = it.id, name = it.name) })
+    return VideosResult(
+        artists = credit.artists,
         category = "Video",
         duration = duration?.let { "%02d:%02d".format(it / 60, it % 60) }.orEmpty(),
         durationSeconds = duration ?: 0,
         resultType = if (isLive) LIVE_RESULT_TYPE else "Video",
         thumbnails = listOf(Thumbnail(306, Regex("([wh])120").replace(thumbnail, "$1544"), 544)),
-        title = title,
+        title = credit.title,
         videoId = id,
         videoType = musicVideoType,
         views = view,
         year = "",
     )
+}

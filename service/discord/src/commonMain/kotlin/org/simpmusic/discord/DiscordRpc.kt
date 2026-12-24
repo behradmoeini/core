@@ -69,7 +69,6 @@ class DiscordRpc(
         val buttons =
             listOf(
                 "Listen on YouTube Music" to "https://music.youtube.com/watch?v=${song.videoId}",
-                "Visit SimpMusic" to "https://github.com/maxrave-dev/SimpMusic",
             )
         gateway.sendPresence(
             Presence(
@@ -133,7 +132,7 @@ class DiscordRpc(
 
     private companion object {
         const val TAG = "DiscordRpc"
-        const val APP_NAME = "SimpMusic"
+        const val APP_NAME = "Listen"
         const val TYPE_LISTENING = 2
         const val USER_AGENT = "Discord-Android/314013;RNA"
         const val APP_ICON =

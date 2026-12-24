@@ -35,7 +35,6 @@ class DiscordRPC(
             buttons =
                 listOf(
                     "Listen on YouTube Music" to "https://music.youtube.com/watch?v=${song.videoId}",
-                    "Visit SimpMusic" to "https://github.com/maxrave-dev/SimpMusic",
                 ),
             type = Type.LISTENING,
             since = currentTime,

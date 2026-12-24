@@ -1,5 +1,6 @@
 package com.maxrave.data.mapping
 
+import com.maxrave.domain.utils.videoCredit
 import com.maxrave.data.parser.toListThumbnail
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.comments.CommentLikeState
@@ -65,17 +66,18 @@ internal fun SongItem.toTrack(): Track =
         year = null,
     )
 
-internal fun VideoItem.toTrack(): Track =
-    Track(
+internal fun VideoItem.toTrack(): Track {
+    val credit = videoCredit(title, artists.map { artist -> Artist(id = artist.id ?: "", name = artist.name) })
+    return Track(
         album = this.album.let { Album(it?.id ?: "", it?.name ?: "") },
-        artists = this.artists.map { artist -> Artist(id = artist.id ?: "", name = artist.name) },
+        artists = credit.artists,
         duration = this.duration.toString(),
         durationSeconds = this.duration,
         isAvailable = false,
         isExplicit = false,
         likeStatus = null,
         thumbnails = this.thumbnails?.thumbnails?.toListThumbnail() ?: listOf(),
-        title = this.title,
+        title = credit.title,
         videoId = this.id,
         videoType = this.musicVideoType,
         category = null,
@@ -83,6 +85,7 @@ internal fun VideoItem.toTrack(): Track =
         resultType = if (this.isLive) LIVE_RESULT_TYPE else null,
         year = null,
     )
+}
 
 @JvmName("SongItemtoTrack")
 internal fun List<SongItem>?.toListTrack(): ArrayList<Track> {

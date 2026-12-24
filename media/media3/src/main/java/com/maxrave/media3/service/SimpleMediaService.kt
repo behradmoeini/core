@@ -1,5 +1,9 @@
 package com.maxrave.media3.service
 
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
+import android.content.IntentFilter
+import android.content.BroadcastReceiver
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.ActivityManager.RunningAppProcessInfo
@@ -75,6 +79,16 @@ internal class SimpleMediaService :
         return super.onBind(intent) ?: binder
     }
 
+    private val screenOff =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context?,
+                intent: Intent?,
+            ) {
+                player.pause()
+            }
+        }
+
     @UnstableApi
     override fun onCreate() {
         super.onCreate()
@@ -105,6 +119,12 @@ internal class SimpleMediaService :
             mediaSession?.setMediaButtonPreferences(
                 commandButtonList,
             )
+        }
+
+        // A TV switched off leaves its box running: the music would go on, unheard, until the queue ends.
+        // The screen saver does not count; it leaves the device awake.
+        if (packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
+            ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         }
 
         val sessionToken = SessionToken(this, ComponentName(this, SimpleMediaService::class.java))
@@ -163,6 +183,7 @@ internal class SimpleMediaService :
 
     @UnstableApi
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOff) }
         super.onDestroy()
         Logger.w("Service", "Simple Media Service Destroyed")
         if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved()) {

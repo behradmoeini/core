@@ -409,10 +409,6 @@ interface DataStoreManager {
 
     suspend fun setAutoCheckForUpdates(autoCheck: Boolean)
 
-    val updateChannel: Flow<String>
-
-    suspend fun setUpdateChannel(channel: String)
-
     val playbackSpeed: Flow<Float>
 
     fun setPlaybackSpeed(speed: Float)
@@ -644,10 +640,6 @@ interface DataStoreManager {
     val localTrackingEnabled: Flow<String>
 
     suspend fun setLocalTrackingEnabled(enabled: Boolean)
-
-    val blogNotificationEnabled: Flow<String>
-
-    suspend fun setBlogNotificationEnabled(enabled: Boolean)
 
     // Auto Backup
     val autoBackupEnabled: Flow<String>

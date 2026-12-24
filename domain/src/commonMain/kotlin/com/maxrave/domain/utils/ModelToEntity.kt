@@ -70,17 +70,18 @@ fun ResultSong.toTrack(): Track =
         year = "",
     )
 
-fun ResultVideo.toTrack(): Track =
-    Track(
+fun ResultVideo.toTrack(): Track {
+    val credit = videoCredit(title, artists ?: listOf())
+    return Track(
         album = null,
-        artists = this.artists ?: listOf(),
+        artists = credit.artists,
         duration = this.duration,
         durationSeconds = this.durationSeconds,
         isAvailable = false,
         isExplicit = false,
         likeStatus = null,
         thumbnails = this.thumbnails,
-        title = this.title,
+        title = credit.title,
         videoId = this.videoId,
         // Was `this.views`, which wrote the localized view-count subtitle ("432K views",
         // "168 N lượt xem") into the type column and from there into song.videoType. The view
@@ -92,6 +93,7 @@ fun ResultVideo.toTrack(): Track =
         year = "",
         views = this.views,
     )
+}
 
 fun SongsResult.toTrack(): Track =
     Track(

@@ -1,5 +1,6 @@
 package com.maxrave.media3.service.callback
 
+import kotlinx.coroutines.flow.firstOrNull
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
@@ -625,8 +626,9 @@ internal class SimpleMediaSessionCallback(
         startPositionMs: Long,
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
         val mediaId = mediaItems.firstOrNull()?.mediaId
+        val spokenQuery = mediaItems.firstOrNull()?.requestMetadata?.searchQuery
         return Futures.transformAsync(
-            scope.future { if (playFromCar(mediaId)) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null },
+            scope.future { if (if (spokenQuery.isNullOrBlank()) playFromCar(mediaId) else playSpoken(spokenQuery)) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null },
             { result ->
                 result?.let { Futures.immediateFuture(it) } ?: run {
                     Logger.w(TAG, "onSetMediaItems: nothing to play for $mediaId")
@@ -635,6 +637,18 @@ internal class SimpleMediaSessionCallback(
             },
             MoreExecutors.directExecutor(),
         )
+    }
+
+    /** "Play … on Listen", said to the Assistant or the car: the best song for the words, then its radio. */
+    private suspend fun playSpoken(query: String): Boolean {
+        val track =
+            searchRepository
+                .getSearchDataSong(query)
+                .firstOrNull { it.data != null || it is Resource.Error<*> }
+                ?.data
+                ?.firstOrNull()
+                ?.toTrack() ?: return false
+        return playRadio(track)
     }
 
     /** Loads the queue for [mediaId], a path built by [onGetChildren] or [onGetSearchResult]; false when there is nothing to play. */
