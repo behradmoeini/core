@@ -18,10 +18,19 @@ private const val REMOTE_TIER = "pipepipe.dev"
 /** How many addresses one tier may give for a song when they serve only its start. */
 private const val ADDRESS_TRIES = 3
 
+/** After a good address, trust a tier's addresses for this long and skip the per-song pre-flight. */
+private const val ADDRESS_TRUST_MS = 10 * 60_000L
+
 actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
     private val faradayDecoder = FaradayJsDecoder()
+
+    // Fork: when a tier last handed out a good stream address. While that is fresh the per-song address
+    // pre-flight is skipped, so back-to-back songs start without waiting on a check. Mirrors Android.
+    private val addressTrustedUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun addressTrusted(tier: String): Boolean = System.currentTimeMillis() < (addressTrustedUntil[tier] ?: 0L)
 
     actual fun init() {
         NewPipe.init(newPipeDownloader)
@@ -124,7 +133,10 @@ actual class Extractor {
                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
                 return null
             }
-            val check = pipeResult.checkAudioAddress()
+            // Fork: skip the per-song address pre-flight while this tier's addresses are still trusted
+            // (see [addressTrusted]); a bad one slipping through is caught by the player's own re-resolve.
+            val trusted = addressTrusted(tier)
+            val check = if (trusted) AddressCheck.GOOD else pipeResult.checkAudioAddress()
             if (check != AddressCheck.GOOD) {
                 Logger.w(TAG, "PipePipe[$tier] address for $videoId: $check (try $attempt)")
                 // Fork: not the tier's fault, and a new address is usually good.
@@ -135,6 +147,7 @@ actual class Extractor {
                 if (tier == LOCAL_TIER && check == AddressCheck.REFUSED) faradayDecoder.invalidate()
                 return null
             }
+            if (!trusted) addressTrustedUntil[tier] = System.currentTimeMillis() + ADDRESS_TRUST_MS
             val label = if (tier == LOCAL_TIER) faradayDecoder.lastOutcomeLabel else REMOTE_TIER
             ExtractSource.record(videoId, "PipePipe · $label")
             Logger.d(TAG, "extract source=PipePipe[$tier] itags=${pipeResult.map { it.first }} for $videoId")
