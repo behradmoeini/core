@@ -33,15 +33,28 @@ private const val ADDRESS_TRIES = 3
  *
  * A failed request does not count: no network is not the tier's fault, and resting a good tier for it
  * made every song slow for minutes after the network came back.
+ *
+ * It also remembers when the tier last handed out a good stream address, so the per-song address
+ * pre-flight can be skipped while that is still fresh (see [addressTrusted]).
  */
 private class TierHealth(
     private val name: String,
 ) {
     private var failuresInARow = 0
     private var restUntilMs = 0L
+    private var addressTrustedUntilMs = 0L
 
     @Synchronized
     fun usable(): Boolean = System.currentTimeMillis() >= restUntilMs
+
+    /** True while this tier's addresses were confirmed good recently, so the pre-flight can be skipped. */
+    @Synchronized
+    fun addressTrusted(): Boolean = System.currentTimeMillis() < addressTrustedUntilMs
+
+    @Synchronized
+    fun recordGoodAddress() {
+        addressTrustedUntilMs = System.currentTimeMillis() + ADDRESS_TRUST_MS
+    }
 
     @Synchronized
     fun report(worked: Boolean) {
@@ -62,6 +75,9 @@ private class TierHealth(
         const val FAILURES_BEFORE_REST = 2
         const val FIRST_REST_MS = 5 * 60_000L
         const val MAX_REST_MS = 60 * 60_000L
+
+        /** After a good address, trust this tier's addresses for this long and skip the pre-flight. */
+        const val ADDRESS_TRUST_MS = 10 * 60_000L
     }
 }
 
@@ -198,7 +214,14 @@ actual class Extractor {
                 health.report(false)
                 return null
             }
-            val check = pipeResult.checkAudioAddress()
+            // Fork: the address pre-flight is a network round-trip paid before the song can start.
+            // Once a tier has handed out a good address it is trusted for a while (see [TierHealth]),
+            // so the next songs start straight away instead of waiting on a check every time; a bad
+            // address slipping through that window is caught by the player's own re-resolve on a 403.
+            // The first song of a session, and one song every trust window, is still checked — which
+            // is what catches a stale player table.
+            val trusted = health.addressTrusted()
+            val check = if (trusted) AddressCheck.GOOD else pipeResult.checkAudioAddress()
             if (check != AddressCheck.GOOD) {
                 Logger.w(TAG, "PipePipe[$tier] address for $videoId: $check (try $attempt)")
                 // Not the tier's fault, and a new address is usually good.
@@ -210,6 +233,7 @@ actual class Extractor {
                 health.report(false)
                 return null
             }
+            if (!trusted) health.recordGoodAddress()
             health.report(true)
             val label = if (tier == LOCAL_TIER) faradayDecoder.lastOutcomeLabel else REMOTE_TIER
             ExtractSource.record(videoId, "PipePipe · $label")

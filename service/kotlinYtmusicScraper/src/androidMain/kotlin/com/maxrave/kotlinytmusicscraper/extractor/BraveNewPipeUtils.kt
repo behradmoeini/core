@@ -21,7 +21,9 @@ internal fun List<Pair<Int, String>>.hasRequiredItags(): Boolean {
 private val streamHealthCheckClient: OkHttpClient by lazy {
     OkHttpClient
         .Builder()
-        .callTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+        // Short on purpose: this runs before the song starts, so on a weak signal it must give up
+        // and let playback begin rather than hang. A request that gets no answer counts as good.
+        .callTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 }
 
