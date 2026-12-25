@@ -3181,6 +3181,9 @@ class SharedMediaPlayerHandler(
             failedInARow = 0
             showToast(ToastType.PlayerError(title.orEmpty()))
             player.pause()
+            // The player went idle before it reported the error, and idle reads as "loading" on
+            // screen: the small player would spin for good. Nothing is loading, so show Play.
+            _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
         }
     }
 
